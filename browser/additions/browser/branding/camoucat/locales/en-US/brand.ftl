@@ -12,12 +12,12 @@
 ##
 ## Reference: https://www.mozilla.org/styleguide/communications/translation/
 
--brand-shorter-name = Camoucat
--brand-short-name = Camoucat
--brand-full-name = Camoucat
--brand-shortcut-name = Camoucat
+-brand-shorter-name = Sailfox
+-brand-short-name = Sailfox
+-brand-full-name = Sailfox
+-brand-shortcut-name = Sailfox
 # This brand name can be used in messages where the product name needs to
 # remain unchanged across different versions (Nightly, Beta, etc.).
--brand-product-name = Camoucat
--vendor-short-name = Camoucat
+-brand-product-name = Sailfox
+-vendor-short-name = Sailfox
 trademarkInfo = { " " }

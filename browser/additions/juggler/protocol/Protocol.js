@@ -272,10 +272,27 @@ const Browser = {
     'newPage': {
       params: {
         browserContextId: t.Optional(t.String),
+        newWindow: t.Optional(t.Boolean),
+        windowId: t.Optional(t.String),
       },
       returns: {
         targetId: t.String,
       }
+    },
+    'listWindows': {
+      returns: {
+        windows: t.Array(t.Any),
+      },
+    },
+    'focusWindow': {
+      params: {
+        windowId: t.String,
+      },
+    },
+    'closeWindow': {
+      params: {
+        windowId: t.String,
+      },
     },
     'close': {},
     'getInfo': {

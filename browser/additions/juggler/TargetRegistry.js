@@ -531,59 +531,142 @@ export class TargetRegistry {
     target.closeCrashedTab();
   }
 
-  async newPage({browserContextId}) {
+  _getWindowId(win) {
+    if (!this._windowIds)
+      this._windowIds = new WeakMap();
+    let id = this._windowIds.get(win);
+    if (!id) {
+      id = helper.generateId();
+      this._windowIds.set(win, id);
+    }
+    return id;
+  }
+
+  _findBrowserWindow(windowId) {
+    if (windowId) {
+      const enumerator = Services.wm.getEnumerator("navigator:browser");
+      while (enumerator.hasMoreElements()) {
+        const win = enumerator.getNext();
+        if (win && !win.closed && this._getWindowId(win) === String(windowId)) {
+          return win;
+        }
+      }
+      throw new Error(`Window not found: ${windowId}`);
+    }
+    const recent = Services.wm.getMostRecentWindow("navigator:browser");
+    if (recent && !recent.closed && recent.gBrowser) {
+      return recent;
+    }
+    return null;
+  }
+
+  async listWindows() {
+    const mostRecent = Services.wm.getMostRecentWindow("navigator:browser");
+    const windows = [];
+    const enumerator = Services.wm.getEnumerator("navigator:browser");
+    while (enumerator.hasMoreElements()) {
+      const win = enumerator.getNext();
+      if (!win || win.closed || !win.gBrowser)
+        continue;
+      const tabIds = [];
+      for (const b of win.gBrowser.browsers) {
+        const target = this._browserToTarget.get(b);
+        if (target)
+          tabIds.push(target.id());
+      }
+      windows.push({
+        windowId: this._getWindowId(win),
+        title: win.document?.title || "",
+        active: win === mostRecent,
+        tabIds,
+      });
+    }
+    return windows;
+  }
+
+  async focusWindow({windowId}) {
+    const win = this._findBrowserWindow(windowId);
+    if (!win)
+      throw new Error(`Window not found: ${windowId}`);
+    win.focus();
+  }
+
+  async closeWindow({windowId}) {
+    const win = this._findBrowserWindow(windowId);
+    if (!win)
+      throw new Error(`Window not found: ${windowId}`);
+    win.close();
+  }
+
+  async newPage({browserContextId, newWindow, windowId}) {
     // Only the browser's first page cannot open beside another
     // (https://github.com/microsoft/playwright/issues/34586). Chaining every
     // page let one that never opened block all the others (#1175).
     if (didCreateFirstPage)
-      return this._newPageInternal({browserContextId});
-    const result = globalNewPageChain.then(() => this._newPageInternal({browserContextId}));
+      return this._newPageInternal({browserContextId, newWindow, windowId});
+    const result = globalNewPageChain.then(() => this._newPageInternal({browserContextId, newWindow, windowId}));
     globalNewPageChain = result.catch(error => { /* swallow errors to keep chain running */ });
     return result;
   }
 
-  async _newPageInternal({browserContextId}) {
+  async _newPageInternal({browserContextId, newWindow = true, windowId}) {
     const browserContext = this.browserContextForId(browserContextId);
     const contextClosed = () => new Error('Failed to open a page: its browser context was closed while it opened');
     if (!browserContext || browserContext.closing)
       throw contextClosed();
-    const features = "chrome,dialog=no,all";
-    // See _callWithURIToLoad in browser.js for the structure of window.arguments
-    // window.arguments[1]: unused (bug 871161)
-    //                 [2]: referrerInfo (nsIReferrerInfo)
-    //                 [3]: postData (nsIInputStream)
-    //                 [4]: allowThirdPartyFixup (bool)
-    //                 [5]: userContextId (int)
-    //                 [6]: originPrincipal (nsIPrincipal)
-    //                 [7]: originStoragePrincipal (nsIPrincipal)
-    //                 [8]: triggeringPrincipal (nsIPrincipal)
-    //                 [9]: allowInheritPrincipal (bool)
-    //                 [10]: csp (nsIContentSecurityPolicy)
-    //                 [11]: nsOpenWindowInfo
-    const args = Cc["@mozilla.org/array;1"].createInstance(Ci.nsIMutableArray);
-    const urlSupports = Cc["@mozilla.org/supports-string;1"].createInstance(
-      Ci.nsISupportsString
-    );
-    urlSupports.data = 'about:blank';
-    args.appendElement(urlSupports); // 0
-    args.appendElement(undefined); // 1
-    args.appendElement(undefined); // 2
-    args.appendElement(undefined); // 3
-    args.appendElement(undefined); // 4
-    const userContextIdSupports = Cc[
-      "@mozilla.org/supports-PRUint32;1"
-    ].createInstance(Ci.nsISupportsPRUint32);
-    userContextIdSupports.data = browserContext.userContextId;
-    args.appendElement(userContextIdSupports); // 5
-    args.appendElement(undefined); // 6
-    args.appendElement(undefined); // 7
-    args.appendElement(Services.scriptSecurityManager.getSystemPrincipal()); // 8
+    let browser;
+    let openedNewWindow = null;
+    if (newWindow === false) {
+      const existingWindow = this._findBrowserWindow(windowId);
+      if (existingWindow && !existingWindow.closed && existingWindow.gBrowser) {
+        const tab = existingWindow.gBrowser.addTab('about:blank', {
+          triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
+          userContextId: browserContext.userContextId,
+        });
+        existingWindow.gBrowser.selectedTab = tab;
+        browser = tab.linkedBrowser;
+      }
+    }
+    if (!browser) {
+      const features = "chrome,dialog=no,all";
+      // See _callWithURIToLoad in browser.js for the structure of window.arguments
+      // window.arguments[1]: unused (bug 871161)
+      //                 [2]: referrerInfo (nsIReferrerInfo)
+      //                 [3]: postData (nsIInputStream)
+      //                 [4]: allowThirdPartyFixup (bool)
+      //                 [5]: userContextId (int)
+      //                 [6]: originPrincipal (nsIPrincipal)
+      //                 [7]: originStoragePrincipal (nsIPrincipal)
+      //                 [8]: triggeringPrincipal (nsIPrincipal)
+      //                 [9]: allowInheritPrincipal (bool)
+      //                 [10]: csp (nsIContentSecurityPolicy)
+      //                 [11]: nsOpenWindowInfo
+      const args = Cc["@mozilla.org/array;1"].createInstance(Ci.nsIMutableArray);
+      const urlSupports = Cc["@mozilla.org/supports-string;1"].createInstance(
+        Ci.nsISupportsString
+      );
+      urlSupports.data = 'about:blank';
+      args.appendElement(urlSupports); // 0
+      args.appendElement(undefined); // 1
+      args.appendElement(undefined); // 2
+      args.appendElement(undefined); // 3
+      args.appendElement(undefined); // 4
+      const userContextIdSupports = Cc[
+        "@mozilla.org/supports-PRUint32;1"
+      ].createInstance(Ci.nsISupportsPRUint32);
+      userContextIdSupports.data = browserContext.userContextId;
+      args.appendElement(userContextIdSupports); // 5
+      args.appendElement(undefined); // 6
+      args.appendElement(undefined); // 7
+      args.appendElement(Services.scriptSecurityManager.getSystemPrincipal()); // 8
 
-    const window = Services.ww.openWindow(null, AppConstants.BROWSER_CHROME_URL, '_blank', features, args);
-    await waitForWindowReady(window);
-    if (window.gBrowser.browsers.length !== 1)
-      throw new Error(`Unexpected number of tabs in the new window: ${window.gBrowser.browsers.length}`);
-    const browser = window.gBrowser.browsers[0];
+      const window = Services.ww.openWindow(null, AppConstants.BROWSER_CHROME_URL, '_blank', features, args);
+      openedNewWindow = window;
+      await waitForWindowReady(window);
+      if (window.gBrowser.browsers.length !== 1)
+        throw new Error(`Unexpected number of tabs in the new window: ${window.gBrowser.browsers.length}`);
+      browser = window.gBrowser.browsers[0];
+    }
     let target = this._browserToTarget.get(browser);
     while (!target) {
       // A tab that opens after its context is destroyed never gets a target.
@@ -595,7 +678,8 @@ export class TargetRegistry {
       removeListener();
       target = this._browserToTarget.get(browser);
       if (!target && browserContext.closing) {
-        window.close();
+        if (openedNewWindow)
+          openedNewWindow.close();
         throw contextClosed();
       }
     }

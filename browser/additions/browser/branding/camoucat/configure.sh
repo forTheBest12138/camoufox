@@ -5,7 +5,7 @@
 # Note: MOZ_APP_VENDOR and MOZ_APP_PROFILE must be set via imply_option() in browser/moz.configure
 # See patches/librewolf/disable-data-reporting-at-compile-time.patch
 
-MOZ_APP_NAME=camoucat
-MOZ_APP_BASENAME=Camoucat
-MOZ_APP_DISPLAYNAME=Camoucat
-MOZ_APP_REMOTINGNAME=camoucat
+MOZ_APP_NAME=sailfox
+MOZ_APP_BASENAME=Sailfox
+MOZ_APP_DISPLAYNAME=Sailfox
+MOZ_APP_REMOTINGNAME=sailfox
