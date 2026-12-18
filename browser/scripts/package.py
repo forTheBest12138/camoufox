@@ -108,28 +108,27 @@ def add_includes_to_package(package_file, includes, fonts, new_file, target, ver
             )
 
         if target == 'macos':
-            # Move Camoufox/Camoufox.app -> Camoufox.app
-            nightly_dir = os.path.join(temp_dir, 'Camoufox')
-            shutil.move(
-                os.path.join(nightly_dir, 'Camoufox.app'), os.path.join(temp_dir, 'Camoufox.app')
-            )
-            # Remove old app dir and all content in it
-            shutil.rmtree(nightly_dir)
+            import glob as _glob
+            app_matches = _glob.glob(os.path.join(temp_dir, '*', '*.app')) + _glob.glob(os.path.join(temp_dir, '*.app'))
+            if not app_matches:
+                raise FileNotFoundError(f'No .app bundle found in {temp_dir}')
+            app_src = app_matches[0]
+            app_name = os.path.basename(app_src)
+            app_dst = os.path.join(temp_dir, app_name)
+            if os.path.abspath(app_src) != os.path.abspath(app_dst):
+                parent_dir = os.path.dirname(app_src)
+                shutil.move(app_src, app_dst)
+                shutil.rmtree(parent_dir, ignore_errors=True)
+            target_dir = os.path.join(app_dst, 'Contents', 'Resources')
         else:
-            # Move contents out of camoufox folder if it exists
-            old_camoufox_dir = os.path.join(temp_dir, 'camoufox')
-            camoufox_dir = os.path.join(temp_dir, 'camoufox-folder')
-            if os.path.exists(old_camoufox_dir):
-                # Rename camoufox_dir
-                os.rename(old_camoufox_dir, camoufox_dir)
-                for item in os.listdir(camoufox_dir):
-                    shutil.move(os.path.join(camoufox_dir, item), temp_dir)
-                os.rmdir(camoufox_dir)
-
-        # Create target_dir
-        if target == 'macos':
-            target_dir = os.path.join(temp_dir, 'Camoufox.app', 'Contents', 'Resources')
-        else:
+            entries = os.listdir(temp_dir)
+            if len(entries) == 1 and os.path.isdir(os.path.join(temp_dir, entries[0])):
+                inner_dir = os.path.join(temp_dir, entries[0])
+                tmp_folder = os.path.join(temp_dir, '__unpack_tmp__')
+                os.rename(inner_dir, tmp_folder)
+                for item in os.listdir(tmp_folder):
+                    shutil.move(os.path.join(tmp_folder, item), temp_dir)
+                os.rmdir(tmp_folder)
             target_dir = temp_dir
 
         # Add includes. A missing one is fatal: an unexpanded MSVC CRT glob used to
@@ -151,44 +150,11 @@ def add_includes_to_package(package_file, includes, fonts, new_file, target, ver
             else:
                 shutil.copy2(include, target_dir)
 
-        # Add the fonts under fonts/. The bundle stores each face once per OS set
-        # (bundle/fonts/groups.json), so look up the groups each OS reads.
-        fonts_dir = os.path.join(target_dir, 'fonts')
-        groups_file = os.path.join('bundle', 'fonts', 'groups.json')
-        wanted = font_groups_for(groups_file, fonts or [])
-        if target == 'linux':
-            # Linux resolves fonts through fontconfig, which is handed the exact
-            # group directories for the claimed OS at launch (utils._generate_fontconfig),
-            # so the subdirectories are the per-OS gate and must be preserved.
-            for g in wanted:
-                shutil.copytree(os.path.join('bundle', 'fonts', g),
-                                os.path.join(fonts_dir, g), dirs_exist_ok=True)
-            shutil.copy2(groups_file, os.path.join(fonts_dir, 'groups.json'))
-        else:
-            # macOS (CoreText) and Windows (DirectWrite) activate ONE flat
-            # directory and cannot read subfolders, so there is no directory
-            # gate on those targets -- the font allowlist is what restricts a
-            # lookup (font-hijacker.patch). Flatten, skipping any face whose
-            # bytes are already present.
-            os.makedirs(fonts_dir, exist_ok=True)
-            seen = set()
-            for g in wanted:
-                for file in list_files(root_dir=os.path.join('bundle', 'fonts', g), suffix='*'):
-                    with open(file, 'rb') as fh:
-                        digest = hashlib.sha256(fh.read()).hexdigest()
-                    if digest in seen:
-                        continue
-                    seen.add(digest)
-                    shutil.copy2(file, os.path.join(fonts_dir, os.path.basename(file)))
-
-        if os.path.isdir(fonts_dir):
-            ascii_file_names(fonts_dir)
+        # Fonts are distributed separately (linked at launch by LiteSail Desktop)
 
         inject_locales(target_dir, target, version, src_dir)
 
-        # uBlock Origin, which both launchers load from addons/UBO/ beside the
-        # binary: AMO's newest, or the release's pin in CAMOUFOX_UBO.
-        run(join([sys.executable, os.path.join('scripts', 'fetch-ubo.py'), 'stage', target_dir]))
+        # Skip built-in uBlock Origin bundling
 
         # Remove unneeded paths
         for path in UNNEEDED_PATHS:
@@ -197,8 +163,10 @@ def add_includes_to_package(package_file, includes, fonts, new_file, target, ver
             elif os.path.exists(os.path.join(target_dir, path)):
                 os.remove(os.path.join(target_dir, path))
 
-        # Update package
-        run(join(['7z', 'u', new_file, f'{temp_dir}/*', '-r', '-mx=9']))
+        # Export tar.gz directly from temp_dir preserving Unix modes and symlinks
+        os.makedirs('r2_out', exist_ok=True)
+        tar_out = os.path.abspath(os.path.join('r2_out', os.path.basename(new_file).rsplit('.', 1)[0] + '.tar.gz'))
+        run(join(['tar', '-czf', tar_out, '-C', temp_dir, '.']))
 
 
 def get_args():
@@ -235,7 +203,7 @@ def main():
         run('./mach package')
         # Find package files
         search_path = os.path.abspath(
-            f'obj-{moz_target}/dist/camoufox-{args.version}-{args.release}.*.{file_ext}'
+            f'obj-{moz_target}/dist/*-{args.version}-{args.release}.*.{file_ext}'
         )
 
     # Copy package files
@@ -252,7 +220,7 @@ def main():
         sys.exit(1)
 
     # Find the package file
-    package_pattern = f'camoufox-{args.version}-{args.release}.en-US.*.{file_ext}'
+    package_pattern = f'*-{args.version}-{args.release}.en-US.*.{file_ext}'
     package_files = glob.glob(package_pattern)
     if not package_files:
         print(f"Error: No package file found matching pattern: {package_pattern}")

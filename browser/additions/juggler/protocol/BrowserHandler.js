@@ -130,9 +130,22 @@ export class BrowserHandler {
     await this._targetRegistry.cancelDownload({uuid});
   }
 
-  async ['Browser.newPage']({browserContextId}) {
-    const targetId = await this._targetRegistry.newPage({browserContextId});
+  async ['Browser.newPage']({browserContextId, newWindow, windowId}) {
+    const targetId = await this._targetRegistry.newPage({browserContextId, newWindow, windowId});
     return {targetId};
+  }
+
+  async ['Browser.listWindows']() {
+    const windows = await this._targetRegistry.listWindows();
+    return {windows};
+  }
+
+  async ['Browser.focusWindow']({windowId}) {
+    await this._targetRegistry.focusWindow({windowId});
+  }
+
+  async ['Browser.closeWindow']({windowId}) {
+    await this._targetRegistry.closeWindow({windowId});
   }
 
   async ['Browser.close']() {

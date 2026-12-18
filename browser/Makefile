@@ -175,7 +175,7 @@ package-linux: fonts-extract
 		--arch $(arch) \
 		--fonts windows macos linux
 
-package-macos: fonts-extract
+package-macos:
 	python3 scripts/package.py macos \
 		--includes \
 			settings/properties.json \
@@ -184,7 +184,7 @@ package-macos: fonts-extract
 		--arch $(arch) \
 		--fonts windows macos linux
 
-package-windows: fonts-extract
+package-windows:
 	python3 scripts/package.py windows \
 		--includes \
 			settings/properties.json \
