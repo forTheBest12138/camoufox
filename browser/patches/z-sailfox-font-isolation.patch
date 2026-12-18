@@ -1,0 +1,1062 @@
+diff --git a/gfx/thebes/CoreTextFontList.cpp b/gfx/thebes/CoreTextFontList.cpp
+index 57ce158..f51cdc8 100644
+--- a/gfx/thebes/CoreTextFontList.cpp
++++ b/gfx/thebes/CoreTextFontList.cpp
+@@ -386,7 +386,7 @@ gfxFont* CTFontEntry::CreateFontInstance(const gfxFontStyle* aFontStyle) {
+       return nullptr;
+     }
+     AutoWriteLock lock(mLock);
+-    unscaledFont = new UnscaledFontMac(baseFont, mIsDataUserFont);
++    unscaledFont = new UnscaledFontMac(baseFont, mIsDataUserFont || mIsBundledFont);
+     mUnscaledFont = unscaledFont;
+   }
+ 
+@@ -445,6 +445,26 @@ CTFontEntry::CTFontEntry(const nsACString& aPostscriptName, WeightRange aWeight,
+   mOpszAxis.mTag = 0;
+ }
+ 
++CTFontEntry::CTFontEntry(const nsACString& aFilePath, uint16_t aFaceIndex,
++                         WeightRange aWeight)
++    : gfxFontEntry(aFilePath, false),
++      mFontRef(nullptr),
++      mSizeHint(0.0),
++      mFontRefInitialized(false),
++      mIsBundledFont(true),
++      mBundledFilePath(aFilePath),
++      mBundledFaceIndex(aFaceIndex),
++      mRequiresAAT(false),
++      mIsCFF(false),
++      mIsCFFInitialized(false),
++      mHasVariations(false),
++      mHasVariationsInitialized(false),
++      mHasAATSmallCaps(false),
++      mHasAATSmallCapsInitialized(false) {
++  mWeightRange = aWeight;
++  mOpszAxis.mTag = 0;
++}
++
+ CTFontEntry::CTFontEntry(const nsACString& aPostscriptName, CGFontRef aFontRef,
+                          WeightRange aWeight, WidthRange aWidth,
+                          SlantStyleRange aStyle, bool aIsDataUserFont,
+@@ -478,7 +498,11 @@ CTFontEntry::CTFontEntry(const nsACString& aPostscriptName, CGFontRef aFontRef,
+ 
+ gfxFontEntry* CTFontEntry::Clone() const {
+   MOZ_ASSERT(!IsUserFont(), "we can only clone installed fonts!");
+-  CTFontEntry* fe = new CTFontEntry(Name(), Weight(), mStandardFace, mSizeHint);
++  CTFontEntry* fe = mIsBundledFont
++                        ? new CTFontEntry(mBundledFilePath, mBundledFaceIndex,
++                                          Weight())
++                        : new CTFontEntry(Name(), Weight(), mStandardFace,
++                                          mSizeHint);
+   fe->mStyleRange = mStyleRange;
+   fe->mWidthRange = mWidthRange;
+   fe->mFixedPitch = mFixedPitch;
+@@ -487,6 +511,25 @@ gfxFontEntry* CTFontEntry::Clone() const {
+ 
+ #if MOZ_FONTATIONS
+ void CTFontEntry::InitSkrifaFontFace() {
++  if (mIsBundledFont) {
++    AutoFDClose fd(PR_Open(mBundledFilePath.get(), PR_RDONLY, 0));
++    MemoryMappedFile file = MemoryMappedFile::Open(fd.get());
++    if (!file.IsValid()) {
++      return;
++    }
++    const Span<const uint8_t> span = file.AsSpan();
++    if (auto* skf = skrifa_font_new_from_index(span.data(), span.size(),
++                                               mBundledFaceIndex)) {
++      SetSkrifaFont(skf, std::move(file));
++      return;
++    }
++    if (mBundledFaceIndex == 0) {
++      if (auto* skf = skrifa_font_new(span.data(), span.size())) {
++        SetSkrifaFont(skf, std::move(file));
++      }
++    }
++    return;
++  }
+   // See if we can get a path to the font file.
+   AutoCFTypeRef<CFStringRef> psname(CreateCFStringForString(mName));
+   if (!psname) {
+@@ -578,6 +621,33 @@ CGFontRef CTFontEntry::CreateOrCopyFontRef() {
+     return mFontRef;
+   }
+ 
++  if (mIsBundledFont) {
++    AutoCFTypeRef<CFURLRef> url(CFURLCreateFromFileSystemRepresentation(
++        kCFAllocatorDefault,
++        reinterpret_cast<const UInt8*>(mBundledFilePath.get()),
++        mBundledFilePath.Length(), false));
++    if (!url) {
++      return nullptr;
++    }
++    AutoCFTypeRef<CFArrayRef> descriptors(
++        CTFontManagerCreateFontDescriptorsFromURL(url));
++    if (!descriptors) {
++      return nullptr;
++    }
++    const CFIndex count = CFArrayGetCount(descriptors);
++    if (mBundledFaceIndex >= count) {
++      return nullptr;
++    }
++    CTFontDescriptorRef desc = (CTFontDescriptorRef)CFArrayGetValueAtIndex(
++        descriptors, mBundledFaceIndex);
++    AutoCFTypeRef<CTFontRef> ctFont(
++        CTFontCreateWithFontDescriptor(desc, 0.0, nullptr));
++    if (!ctFont) {
++      return nullptr;
++    }
++    return CTFontCopyGraphicsFont(ctFont, nullptr);
++  }
++
+   CrashReporter::AutoRecordAnnotation autoFontName(
+       CrashReporter::Annotation::FontName, mName);
+ 
+@@ -1083,7 +1153,7 @@ CoreTextFontList::CoreTextFontList()
+   const bool camouNativeIdentity =
+       MaskConfig::GetSpoofedOS() == MaskConfig::SpoofedOS::MacOS;
+   if (StaticPrefs::gfx_bundled_fonts_activate_AtStartup() != 0 &&
+-      !camouNativeIdentity) {
++      !camouNativeIdentity && !IsFontIsolationActive()) {
+     auto timerId = glean::fontlist::bundledfonts_activate.Start();
+     ActivateBundledFonts();
+     glean::fontlist::bundledfonts_activate.StopAndAccumulate(
+@@ -1369,6 +1439,9 @@ void CoreTextFontList::InitSharedFontListForPlatform() {
+       }
+     }
+ #endif
++    if (IsFontIsolationActive()) {
++      CollectBundledFamilies(families);
++    }
+     SharedFontList()->SetFamilyNames(families);
+     InitAliasesForSingleFaceList();
+     GetPrefsAndStartLoader();
+@@ -1527,6 +1600,15 @@ already_AddRefed<gfxFontEntry> CoreTextFontList::LookupLocalFont(
+   CrashReporter::AutoRecordAnnotation autoFontName(
+       CrashReporter::Annotation::FontName, aFontName);
+ 
++  if (IsIsolatedContent(aFontVisibilityProvider) && SharedFontList()) {
++    if (SharedFontList()->NumLocalFaces() == 0) {
++      InitOtherFamilyNames(false);
++    }
++    return LookupInSharedFaceNameList(aFontVisibilityProvider, aFontName,
++                                      aWeightForEntry, aWidthForEntry,
++                                      aStyleForEntry);
++  }
++
+   AutoCFTypeRef<CFStringRef> faceName(CreateCFStringForString(aFontName));
+   if (!faceName) {
+     return nullptr;
+@@ -1640,6 +1722,14 @@ bool CoreTextFontList::FindAndAddFamiliesLocked(
+     nsTArray<FamilyAndGeneric>* aOutput, FindFamiliesFlags aFlags,
+     gfxFontStyle* aStyle, nsAtom* aLanguage, gfxFloat aDevToCssSize) {
+   if (aFamily.EqualsLiteral(kSystemFont_system)) {
++    if (IsIsolatedContent(aFontVisibilityProvider)) {
++      if (MaskConfig::GetSpoofedOS() == MaskConfig::SpoofedOS::MacOS) {
++        return gfxPlatformFontList::FindAndAddFamiliesLocked(
++            aFontVisibilityProvider, aGeneric, "Helvetica"_ns, aOutput, aFlags,
++            aStyle, aLanguage, aDevToCssSize);
++      }
++      return false;
++    }
+     // Search for special system font name, -apple-system. This is not done via
+     // the shared fontlist because the hidden system font may not be included
+     // there; we create a separate gfxFontFamily to manage this family.
+@@ -1799,6 +1889,13 @@ already_AddRefed<gfxFontFamily> CoreTextFontList::CreateFontFamily(
+ 
+ already_AddRefed<gfxFontEntry> CoreTextFontList::CreateFontEntry(
+     fontlist::Face* aFace, const fontlist::Family* aFamily) {
++  if (aFamily && aFamily->IsBundled() && IsFontIsolationActive()) {
++    RefPtr<CTFontEntry> fe = MakeRefPtr<CTFontEntry>(
++        aFace->mDescriptor.AsString(SharedFontList()), aFace->mIndex,
++        aFace->mWeight);
++    fe->InitializeFrom(aFace, aFamily);
++    return fe.forget();
++  }
+   RefPtr fe = MakeRefPtr<CTFontEntry>(
+       aFace->mDescriptor.AsString(SharedFontList()), aFace->mWeight, false,
+       0.0);  // XXX standardFace, sizeHint
+@@ -1891,10 +1988,241 @@ void CoreTextFontList::AddFaceInitData(
+   }
+ }
+ 
++void CoreTextFontList::CollectBundledFamilies(
++    nsTArray<fontlist::Family::InitData>& aFamilies) {
++  mBundledFamilyFaces.Clear();
++  nsCOMPtr<nsIFile> fontsDir;
++  if (NS_FAILED(NS_GetSpecialDirectory(NS_GRE_DIR, getter_AddRefs(fontsDir))) ||
++      NS_FAILED(fontsDir->Append(u"fonts"_ns))) {
++    return;
++  }
++
++  static const char16_t* kWinGroups[] = {u"W", u"LW", u"MW", u"LMW"};
++  static const char16_t* kMacGroups[] = {u"M", u"LM", u"MW", u"LMW"};
++  static const char16_t* kLinGroups[] = {u"L", u"LM", u"LW", u"LMW"};
++
++  const auto os = MaskConfig::GetSpoofedOS();
++  const char16_t* const* groups = nullptr;
++  size_t groupCount = 0;
++  bool includeTwemoji = false;
++  switch (os) {
++    case MaskConfig::SpoofedOS::Windows:
++      groups = kWinGroups;
++      groupCount = std::size(kWinGroups);
++      includeTwemoji = true;
++      break;
++    case MaskConfig::SpoofedOS::MacOS:
++      groups = kMacGroups;
++      groupCount = std::size(kMacGroups);
++      break;
++    case MaskConfig::SpoofedOS::Linux:
++      groups = kLinGroups;
++      groupCount = std::size(kLinGroups);
++      includeTwemoji = true;
++      break;
++    default:
++      return;
++  }
++
++  nsTHashSet<nsCStringHashKey> seenFamilies;
++  nsTHashSet<nsCStringHashKey> seenFaces;
++
++  auto scanFile = [&](nsIFile* aFile) {
++    nsAutoCString filePath;
++    if (NS_FAILED(aFile->GetNativePath(filePath))) {
++      return;
++    }
++    AutoCFTypeRef<CFURLRef> url(CFURLCreateFromFileSystemRepresentation(
++        kCFAllocatorDefault, reinterpret_cast<const UInt8*>(filePath.get()),
++        filePath.Length(), false));
++    if (!url) {
++      return;
++    }
++    AutoCFTypeRef<CFArrayRef> descriptors(
++        CTFontManagerCreateFontDescriptorsFromURL(url));
++    if (!descriptors) {
++      return;
++    }
++    const CFIndex count = CFArrayGetCount(descriptors);
++    for (CFIndex i = 0; i < count; ++i) {
++      CTFontDescriptorRef desc =
++          (CTFontDescriptorRef)CFArrayGetValueAtIndex(descriptors, i);
++      AutoCFTypeRef<CFStringRef> familyCF(
++          (CFStringRef)CTFontDescriptorCopyAttribute(
++              desc, kCTFontFamilyNameAttribute));
++      AutoCFTypeRef<CFStringRef> psCF(
++          (CFStringRef)CTFontDescriptorCopyAttribute(desc, kCTFontNameAttribute));
++      if (!familyCF || !psCF) {
++        continue;
++      }
++      if (CFStringCompare(familyCF, CFSTR("LastResort"),
++                          kCFCompareCaseInsensitive) == kCFCompareEqualTo ||
++          CFStringCompare(familyCF, CFSTR(".LastResort"),
++                          kCFCompareCaseInsensitive) == kCFCompareEqualTo) {
++        continue;
++      }
++      nsAutoString family16;
++      GetStringForCFString(familyCF, family16);
++      NS_ConvertUTF16toUTF8 familyName(family16);
++      if (familyName.IsEmpty() || familyName.First() == '.') {
++        continue;
++      }
++      nsAutoString ps16;
++      GetStringForCFString(psCF, ps16);
++      NS_ConvertUTF16toUTF8 psName(ps16);
++      if (psName.IsEmpty() || psName.First() == '.') {
++        continue;
++      }
++
++      nsAutoCString rawKey;
++      GenerateFontListKey(familyName, rawKey);
++      nsAutoCString bundledKey;
++      MakeBundledKey(rawKey, bundledKey);
++
++      nsAutoCString faceDedupKey(bundledKey);
++      faceDedupKey.Append('|');
++      faceDedupKey.Append(psName);
++      if (seenFaces.Contains(faceDedupKey)) {
++        continue;
++      }
++      seenFaces.Insert(faceDedupKey);
++
++      BundledFaceMeta meta;
++      meta.mFilePath = filePath;
++      meta.mFaceIndex = static_cast<uint16_t>(i);
++      meta.mPsName = psName;
++      meta.mWeight = 400;
++      meta.mWidth = WidthRange(FontWidth::NORMAL);
++      meta.mStyle = SlantStyleRange(FontSlantStyle::NORMAL);
++      meta.mFixedPitch = false;
++
++      AutoCFTypeRef<CFStringRef> styleCF(
++          (CFStringRef)CTFontDescriptorCopyAttribute(
++              desc, kCTFontStyleNameAttribute));
++      if (styleCF) {
++        nsAutoString style16;
++        GetStringForCFString(styleCF, style16);
++        CopyUTF16toUTF8(style16, meta.mStyleName);
++      }
++
++      AutoCFTypeRef<CFDictionaryRef> traitsDict(
++          (CFDictionaryRef)CTFontDescriptorCopyAttribute(
++              desc, kCTFontTraitsAttribute));
++      if (traitsDict) {
++        CFNumberRef weight =
++            (CFNumberRef)CFDictionaryGetValue(traitsDict, kCTFontWeightTrait);
++        if (weight) {
++          CGFloat weightValue = 0.0;
++          CFNumberGetValue(weight, kCFNumberCGFloatType, &weightValue);
++          meta.mWeight = CoreTextWeightToCSSWeight(weightValue);
++        }
++        CFNumberRef width =
++            (CFNumberRef)CFDictionaryGetValue(traitsDict, kCTFontWidthTrait);
++        if (width) {
++          CGFloat widthValue = 0.0;
++          CFNumberGetValue(width, kCFNumberCGFloatType, &widthValue);
++          float w = static_cast<float>(widthValue);
++          meta.mWidth = WidthRange(FontWidth::FromFloat(
++              w < 0 ? 100.0f + w * 50.0f : 100.0f + w * 100.0f));
++        }
++        CFNumberRef symbolicTraits = (CFNumberRef)CFDictionaryGetValue(
++            traitsDict, kCTFontSymbolicTrait);
++        if (symbolicTraits) {
++          int32_t sym = 0;
++          CFNumberGetValue(symbolicTraits, kCFNumberSInt32Type, &sym);
++          if (sym & kCTFontMonoSpaceTrait) {
++            meta.mFixedPitch = true;
++          }
++          if (sym & kCTFontItalicTrait) {
++            meta.mStyle = SlantStyleRange(FontSlantStyle::ITALIC);
++          }
++        }
++      }
++
++      auto* list = mBundledFamilyFaces.GetOrInsertNew(bundledKey);
++      list->AppendElement(std::move(meta));
++
++      if (!seenFamilies.Contains(bundledKey)) {
++        seenFamilies.Insert(bundledKey);
++        aFamilies.AppendElement(fontlist::Family::InitData(
++            bundledKey, familyName, fontlist::Family::kNoIndex,
++            FontVisibility::Base, /* aBundled = */ true));
++      }
++    }
++  };
++
++  for (size_t gi = 0; gi < groupCount; ++gi) {
++    nsCOMPtr<nsIFile> groupDir;
++    if (NS_FAILED(fontsDir->Clone(getter_AddRefs(groupDir))) ||
++        NS_FAILED(groupDir->Append(nsDependentString(groups[gi])))) {
++      continue;
++    }
++    nsCOMPtr<nsIDirectoryEnumerator> entries;
++    if (NS_FAILED(groupDir->GetDirectoryEntries(getter_AddRefs(entries))) ||
++        !entries) {
++      continue;
++    }
++    bool hasMore = false;
++    while (NS_SUCCEEDED(entries->HasMoreElements(&hasMore)) && hasMore) {
++      nsCOMPtr<nsISupports> item;
++      if (NS_FAILED(entries->GetNext(getter_AddRefs(item)))) {
++        break;
++      }
++      nsCOMPtr<nsIFile> file = do_QueryInterface(item);
++      bool isFile = false;
++      if (file && NS_SUCCEEDED(file->IsFile(&isFile)) && isFile) {
++        scanFile(file);
++      }
++    }
++  }
++
++  if (includeTwemoji) {
++    nsCOMPtr<nsIFile> twemoji;
++    if (NS_SUCCEEDED(fontsDir->Clone(getter_AddRefs(twemoji))) &&
++        NS_SUCCEEDED(twemoji->Append(u"TwemojiMozilla.ttf"_ns))) {
++      bool exists = false;
++      if (NS_SUCCEEDED(twemoji->Exists(&exists)) && exists) {
++        scanFile(twemoji);
++      }
++    }
++  }
++}
++
+ void CoreTextFontList::GetFacesInitDataForFamily(
+     const fontlist::Family* aFamily, nsTArray<fontlist::Face::InitData>& aFaces,
+     bool aLoadCmaps) const {
+   auto name = aFamily->Key().AsString(SharedFontList());
++  if (aFamily->IsBundled() && IsFontIsolationActive()) {
++    const auto* metas = mBundledFamilyFaces.Get(name);
++    if (!metas) {
++      return;
++    }
++    for (const auto& meta : *metas) {
++      RefPtr<gfxCharacterMap> charmap;
++      if (aLoadCmaps) {
++        RefPtr<CTFontEntry> fe = MakeRefPtr<CTFontEntry>(
++            meta.mFilePath, meta.mFaceIndex,
++            WeightRange(FontWeight::FromInt(meta.mWeight)));
++        fe->ReadCMAP();
++        charmap = fe->GetCharacterMap();
++      }
++      auto data = fontlist::Face::InitData{
++          meta.mFilePath,
++          meta.mFaceIndex,
++          meta.mFixedPitch,
++          WeightRange(FontWeight::FromInt(meta.mWeight)),
++          meta.mWidth,
++          meta.mStyle,
++          charmap,
++      };
++      if (meta.mStyleName.EqualsLiteral("Regular")) {
++        aFaces.InsertElementAt(0, std::move(data));
++      } else {
++        aFaces.AppendElement(std::move(data));
++      }
++    }
++    return;
++  }
+   CrashReporter::AutoRecordAnnotation autoFontName(
+       CrashReporter::Annotation::FontName, name);
+ 
+@@ -1937,21 +2265,19 @@ void CoreTextFontList::ReadFaceNamesForFamily(
+   fontlist::FontList* list = SharedFontList();
+   nsAutoCString canonicalName(aFamily->DisplayName().AsString(list));
+   const auto* facePtrs = aFamily->Faces(list);
++  const bool isBundled = aFamily->IsBundled() && IsFontIsolationActive();
++  nsAutoCString familyKey(aFamily->Key().AsString(list));
+   for (uint32_t i = 0, n = aFamily->NumFaces(); i < n; i++) {
+     auto* face = facePtrs[i].ToPtr<const fontlist::Face>(list);
+     if (!face) {
+       continue;
+     }
+     nsAutoCString name(face->mDescriptor.AsString(list));
+-    // We create a temporary CTFontEntry just to read family names from the
+-    // 'name' table in the font resource. The style attributes here are ignored
+-    // as this entry is not used for font style matching.
+-    // The size hint might be used to select which face is accessed in the case
+-    // of the macOS UI font; see CTFontEntry::GetFontRef(). We pass 16.0 in
+-    // order to get a standard text-size face in this case, although it's
+-    // unlikely to matter for the purpose of just reading family names.
+-    RefPtr fe = MakeRefPtr<CTFontEntry>(name, WeightRange(FontWeight::NORMAL),
+-                                        false, 16.0);
++    RefPtr<gfxFontEntry> fe =
++        isBundled
++            ? MakeRefPtr<CTFontEntry>(name, face->mIndex, face->mWeight)
++            : MakeRefPtr<CTFontEntry>(name, WeightRange(FontWeight::NORMAL),
++                                      false, 16.0);
+     gfxFontEntry::AutoTable nameTable(fe, kNAME);
+     if (!nameTable) {
+       continue;
+@@ -1964,10 +2290,37 @@ void CoreTextFontList::ReadFaceNamesForFamily(
+     for (const auto& alias : otherFamilyNames) {
+       nsAutoCString key;
+       GenerateFontListKey(alias, key);
++      if (isBundled) {
++        nsAutoCString bundledKey;
++        MakeBundledKey(key, bundledKey);
++        key = bundledKey;
++      }
+       auto aliasData = mAliasTable.GetOrInsertNew(key);
+       aliasData->InitFromFamily(aFamily, canonicalName);
+       aliasData->mFaces.AppendElement(facePtrs[i]);
+     }
++    if (isBundled && aNeedFullnamePostscriptNames) {
++      nsAutoCString psname, fullname;
++      if (NS_SUCCEEDED(gfxFontUtils::ReadCanonicalName(
++              nameData, dataLength, gfxFontUtils::NAME_ID_POSTSCRIPT,
++              psname))) {
++        ToLowerCase(psname);
++        nsAutoCString bundledPs;
++        MakeBundledKey(psname, bundledPs);
++        MaybeAddToLocalNameTable(bundledPs,
++                                 fontlist::LocalFaceRec::InitData(familyKey, i));
++      }
++      if (NS_SUCCEEDED(gfxFontUtils::ReadCanonicalName(
++              nameData, dataLength, gfxFontUtils::NAME_ID_FULL, fullname))) {
++        ToLowerCase(fullname);
++        if (fullname != psname) {
++          nsAutoCString bundledFull;
++          MakeBundledKey(fullname, bundledFull);
++          MaybeAddToLocalNameTable(
++              bundledFull, fontlist::LocalFaceRec::InitData(familyKey, i));
++        }
++      }
++    }
+   }
+ }
+ 
+@@ -2011,6 +2364,21 @@ void CoreTextFontList::InitSystemFontNames() {
+ FontFamily CoreTextFontList::GetDefaultFontForPlatform(
+     FontVisibilityProvider* aFontVisibilityProvider, const gfxFontStyle* aStyle,
+     nsAtom* aLanguage) {
++  if (IsIsolatedContent(aFontVisibilityProvider)) {
++    const nsLiteralCString defaultFam = []() -> nsLiteralCString {
++      switch (MaskConfig::GetSpoofedOS()) {
++        case MaskConfig::SpoofedOS::Windows:
++          return "Arial"_ns;
++        case MaskConfig::SpoofedOS::MacOS:
++          return "Helvetica"_ns;
++        case MaskConfig::SpoofedOS::Linux:
++          return "DejaVu Sans"_ns;
++        default:
++          return "Arial"_ns;
++      }
++    }();
++    return FindFamily(aFontVisibilityProvider, defaultFam);
++  }
+   AutoCFTypeRef<CTFontRef> font(CTFontCreateUIFontForLanguage(
+       kCTFontUIFontUser, 0.0, nullptr));  // TODO: language
+   AutoCFTypeRef<CFStringRef> name(CTFontCopyFamilyName(font));
+diff --git a/gfx/thebes/CoreTextFontList.h b/gfx/thebes/CoreTextFontList.h
+index 780964a..4d2c1f2 100644
+--- a/gfx/thebes/CoreTextFontList.h
++++ b/gfx/thebes/CoreTextFontList.h
+@@ -35,6 +35,11 @@ class CTFontEntry final : public gfxFontEntry {
+   CTFontEntry(const nsACString& aPostscriptName, WeightRange aWeight,
+               bool aIsStandardFace = false, double aSizeHint = 0.0);
+ 
++  // Sailfox: bundled font face loaded directly from file URL without global
++  // CoreText registration.
++  CTFontEntry(const nsACString& aFilePath, uint16_t aFaceIndex,
++              WeightRange aWeight);
++
+   // for use with data fonts
+   CTFontEntry(const nsACString& aPostscriptName, CGFontRef aFontRef,
+               WeightRange aWeight, WidthRange aWidth, SlantStyleRange aStyle,
+@@ -98,6 +103,9 @@ class CTFontEntry final : public gfxFontEntry {
+   const double mSizeHint;
+ 
+   bool mFontRefInitialized MOZ_GUARDED_BY(mLock);
++  bool mIsBundledFont = false;
++  nsCString mBundledFilePath;
++  uint16_t mBundledFaceIndex = 0;
+ 
+   mozilla::Atomic<bool> mRequiresAAT;
+   mozilla::Atomic<bool> mIsCFF;
+@@ -274,6 +282,27 @@ class CoreTextFontList : public gfxPlatformFontList {
+   void ActivateBundledFonts();
+ #endif
+ 
++  // Sailfox: private bundled font index (parent process only) for full
++  // isolation without CTFontManagerRegisterFontURLs.
++  struct BundledFaceMeta {
++    nsCString mFilePath;
++    uint16_t mFaceIndex = 0;
++    nsCString mPsName;
++    nsCString mStyleName;
++    int32_t mWeight = 400;
++    WidthRange mWidth;
++    SlantStyleRange mStyle;
++    bool mFixedPitch = false;
++  };
++  void CollectBundledFamilies(
++      nsTArray<mozilla::fontlist::Family::InitData>& aFamilies)
++      MOZ_REQUIRES(mLock);
++  nsClassHashtable<nsCStringHashKey, nsTArray<BundledFaceMeta>>
++      mBundledFamilyFaces;
++  bool NeedFullnamePostscriptNames() override {
++    return IsFontIsolationActive();
++  }
++
+   // default font for use with system-wide font fallback
+   CTFontRef mDefaultFont;
+ 
+diff --git a/gfx/thebes/gfxDWriteFontList.cpp b/gfx/thebes/gfxDWriteFontList.cpp
+index 70740ae..e2ea4a7 100644
+--- a/gfx/thebes/gfxDWriteFontList.cpp
++++ b/gfx/thebes/gfxDWriteFontList.cpp
+@@ -1072,6 +1072,21 @@ gfxDWriteFontList::gfxDWriteFontList() : mForceGDIClassicMaxFontSize(0.0) {
+ FontFamily gfxDWriteFontList::GetDefaultFontForPlatform(
+     FontVisibilityProvider* aFontVisibilityProvider, const gfxFontStyle* aStyle,
+     nsAtom* aLanguage) {
++  if (IsIsolatedContent(aFontVisibilityProvider)) {
++    const nsLiteralCString defaultFam = []() -> nsLiteralCString {
++      switch (MaskConfig::GetSpoofedOS()) {
++        case MaskConfig::SpoofedOS::Windows:
++          return "Arial"_ns;
++        case MaskConfig::SpoofedOS::MacOS:
++          return "Helvetica"_ns;
++        case MaskConfig::SpoofedOS::Linux:
++          return "DejaVu Sans"_ns;
++        default:
++          return "Arial"_ns;
++      }
++    }();
++    return FindFamily(aFontVisibilityProvider, defaultFam);
++  }
+   // try Arial first
+   FontFamily ff;
+   ff = FindFamily(aFontVisibilityProvider, "Arial"_ns);
+@@ -1372,9 +1387,14 @@ void gfxDWriteFontList::AppendFamiliesFromCollection(
+       bool bad = mBadUnderlineFamilyNames.ContainsSorted(key);
+       bool classic =
+           aForceClassicFams && aForceClassicFams->ContainsSorted(key);
++      const bool isBundled = (aCollection != mSystemFonts);
++      if (isBundled && IsFontIsolationActive()) {
++        nsAutoCString bundledKey;
++        MakeBundledKey(key, bundledKey);
++        key = bundledKey;
++      }
+       aFamilies.AppendElement(fontlist::Family::InitData(
+-          key, name, i, visibility, aCollection != mSystemFonts, bad, classic,
+-          altLocale));
++          key, name, i, visibility, isBundled, bad, classic, altLocale));
+     };
+ 
+     auto visibilityForName = [&](const nsACString& aName) -> FontVisibility {
+@@ -1677,10 +1697,16 @@ void gfxDWriteFontList::ReadFaceNamesForFamily(
+       AutoTArray<nsCString, 4> otherFamilyNames;
+       gfxFontUtils::ReadOtherFamilyNamesForFace(familyName, data, size,
+                                                 otherFamilyNames, false);
++      const bool isBundled = aFamily->IsBundled() && IsFontIsolationActive();
+       for (const auto& alias : otherFamilyNames) {
+-        nsAutoCString key(alias);
+-        ToLowerCase(key);
+-        auto aliasData = mAliasTable.GetOrInsertNew(key);
++        nsAutoCString aliasKey(alias);
++        ToLowerCase(aliasKey);
++        if (isBundled) {
++          nsAutoCString bundledKey;
++          MakeBundledKey(aliasKey, bundledKey);
++          aliasKey = bundledKey;
++        }
++        auto aliasData = mAliasTable.GetOrInsertNew(aliasKey);
+         aliasData->InitFromFamily(aFamily, familyName);
+         aliasData->mFaces.AppendElement(facePtrs[i]);
+       }
+@@ -1695,7 +1721,11 @@ void gfxDWriteFontList::ReadFaceNamesForFamily(
+         if (NS_SUCCEEDED(gfxFontUtils::ReadCanonicalName(
+                 data, size, gfxFontUtils::NAME_ID_POSTSCRIPT, psname))) {
+           ToLowerCase(psname);
+-          MaybeAddToLocalNameTable(psname,
++          nsAutoCString localKey(psname);
++          if (isBundled) {
++            MakeBundledKey(psname, localKey);
++          }
++          MaybeAddToLocalNameTable(localKey,
+                                    fontlist::LocalFaceRec::InitData(key, i));
+         }
+       }
+@@ -1703,7 +1733,11 @@ void gfxDWriteFontList::ReadFaceNamesForFamily(
+               data, size, gfxFontUtils::NAME_ID_FULL, fullname))) {
+         ToLowerCase(fullname);
+         if (fullname != psname) {
+-          MaybeAddToLocalNameTable(fullname,
++          nsAutoCString localKey(fullname);
++          if (isBundled) {
++            MakeBundledKey(fullname, localKey);
++          }
++          MaybeAddToLocalNameTable(localKey,
+                                    fontlist::LocalFaceRec::InitData(key, i));
+         }
+       }
+@@ -2268,6 +2302,12 @@ bool gfxDWriteFontList::FindAndAddFamiliesLocked(
+   nsAutoCString keyName(aFamily);
+   BuildKeyNameFromFontName(keyName);
+ 
++  if (IsIsolatedContent(aFontVisibilityProvider)) {
++    return gfxPlatformFontList::FindAndAddFamiliesLocked(
++        aFontVisibilityProvider, aGeneric, keyName, aOutput, aFlags, aStyle,
++        aLanguage, aDevToCssSize);
++  }
++
+   const bool useHardcodedList =
+       aFontVisibilityProvider
+           ? aFontVisibilityProvider->ShouldResistFingerprinting(
+@@ -2750,6 +2790,9 @@ class BundledFontFileEnumerator : public IDWriteFontFileEnumerator {
+   nsCOMPtr<nsIFile> mFontDir;
+   nsCOMPtr<nsIDirectoryEnumerator> mEntries;
+   nsCOMPtr<nsISupports> mCurrent;
++  nsTArray<nsCOMPtr<nsIFile>> mPendingDirs;
++  nsTArray<nsCOMPtr<nsIFile>> mPendingFiles;
++  bool mIsolationActive = false;
+   // Camoufox: see the constructor.
+   bool mStockFilesOnly = false;
+ };
+@@ -2773,13 +2816,92 @@ BundledFontFileEnumerator::BundledFontFileEnumerator(IDWriteFactory* aFactory,
+                                                      nsIFile* aFontDir)
+     : mFactory(aFactory),
+       mFontDir(aFontDir),
++      mIsolationActive(gfxPlatformFontList::IsFontIsolationActive()),
+       mStockFilesOnly(
+           MaskConfig::GetSpoofedOS() == MaskConfig::SpoofedOS::Windows) {
++  if (mIsolationActive) {
++    static const char16_t* kWinGroups[] = {u"W", u"LW", u"MW", u"LMW"};
++    static const char16_t* kMacGroups[] = {u"M", u"LM", u"MW", u"LMW"};
++    static const char16_t* kLinGroups[] = {u"L", u"LM", u"LW", u"LMW"};
++    const char16_t* const* groups = nullptr;
++    size_t groupCount = 0;
++    bool includeTwemoji = false;
++    switch (MaskConfig::GetSpoofedOS()) {
++      case MaskConfig::SpoofedOS::Windows:
++        groups = kWinGroups;
++        groupCount = std::size(kWinGroups);
++        includeTwemoji = true;
++        break;
++      case MaskConfig::SpoofedOS::MacOS:
++        groups = kMacGroups;
++        groupCount = std::size(kMacGroups);
++        break;
++      case MaskConfig::SpoofedOS::Linux:
++        groups = kLinGroups;
++        groupCount = std::size(kLinGroups);
++        includeTwemoji = true;
++        break;
++      default:
++        break;
++    }
++    for (size_t i = 0; i < groupCount; ++i) {
++      nsCOMPtr<nsIFile> subDir;
++      if (NS_SUCCEEDED(mFontDir->Clone(getter_AddRefs(subDir))) &&
++          NS_SUCCEEDED(subDir->Append(nsDependentString(groups[i])))) {
++        bool isDir = false;
++        if (NS_SUCCEEDED(subDir->IsDirectory(&isDir)) && isDir) {
++          mPendingDirs.AppendElement(std::move(subDir));
++        }
++      }
++    }
++    if (includeTwemoji) {
++      nsCOMPtr<nsIFile> twemoji;
++      if (NS_SUCCEEDED(mFontDir->Clone(getter_AddRefs(twemoji))) &&
++          NS_SUCCEEDED(twemoji->Append(u"TwemojiMozilla.ttf"_ns))) {
++        bool exists = false;
++        if (NS_SUCCEEDED(twemoji->Exists(&exists)) && exists) {
++          mPendingFiles.AppendElement(std::move(twemoji));
++        }
++      }
++    }
++    return;
++  }
+   mFontDir->GetDirectoryEntries(getter_AddRefs(mEntries));
+ }
+ 
+ IFACEMETHODIMP
+ BundledFontFileEnumerator::MoveNext(BOOL* aHasCurrentFile) {
++  if (mIsolationActive) {
++    while (true) {
++      if (mEntries) {
++        bool hasMore = false;
++        if (NS_SUCCEEDED(mEntries->HasMoreElements(&hasMore)) && hasMore) {
++          if (NS_SUCCEEDED(mEntries->GetNext(getter_AddRefs(mCurrent)))) {
++            nsCOMPtr<nsIFile> f = do_QueryInterface(mCurrent);
++            bool isFile = false;
++            if (f && NS_SUCCEEDED(f->IsFile(&isFile)) && isFile) {
++              *aHasCurrentFile = TRUE;
++              return S_OK;
++            }
++          }
++          continue;
++        }
++        mEntries = nullptr;
++      }
++      if (!mPendingDirs.IsEmpty()) {
++        nsCOMPtr<nsIFile> nextDir = mPendingDirs.PopLastElement();
++        nextDir->GetDirectoryEntries(getter_AddRefs(mEntries));
++        continue;
++      }
++      if (!mPendingFiles.IsEmpty()) {
++        mCurrent = mPendingFiles.PopLastElement();
++        *aHasCurrentFile = TRUE;
++        return S_OK;
++      }
++      *aHasCurrentFile = FALSE;
++      return S_OK;
++    }
++  }
+   bool hasMore = false;
+   while (mEntries) {
+     hasMore = false;
+diff --git a/gfx/thebes/gfxPlatformFontList.cpp b/gfx/thebes/gfxPlatformFontList.cpp
+index 8a912c5..a889412 100644
+--- a/gfx/thebes/gfxPlatformFontList.cpp
++++ b/gfx/thebes/gfxPlatformFontList.cpp
+@@ -923,6 +923,133 @@ bool gfxPlatformFontList::MaskedFontListBlocks(
+              aLowercaseFamily.BeginReading(), aLowercaseFamily.Length()));
+ }
+ 
++/* static */
++bool gfxPlatformFontList::IsFontIsolationActive() {
++  static const bool active = [] {
++    const auto os = MaskConfig::GetSpoofedOS();
++    if (os != MaskConfig::SpoofedOS::Windows &&
++        os != MaskConfig::SpoofedOS::MacOS &&
++        os != MaskConfig::SpoofedOS::Linux) {
++      return false;
++    }
++    nsCOMPtr<nsIFile> dir;
++    if (NS_FAILED(NS_GetSpecialDirectory(NS_GRE_DIR, getter_AddRefs(dir)))) {
++      return false;
++    }
++    if (NS_FAILED(dir->Append(u"fonts"_ns)) ||
++        NS_FAILED(dir->Append(u"groups.json"_ns))) {
++      return false;
++    }
++    bool exists = false;
++    return NS_SUCCEEDED(dir->Exists(&exists)) && exists;
++  }();
++  return active;
++}
++
++/* static */
++bool gfxPlatformFontList::IsIsolatedContent(
++    FontVisibilityProvider* aFontVisibilityProvider) {
++  return IsFontIsolationActive() && aFontVisibilityProvider &&
++         !aFontVisibilityProvider->IsChrome();
++}
++
++/* static */
++void gfxPlatformFontList::MakeBundledKey(const nsACString& aLowerKey,
++                                         nsACString& aOut) {
++  if (!aLowerKey.IsEmpty() && aLowerKey.First() == kBundledKeyPrefix) {
++    aOut.Assign(aLowerKey);
++    return;
++  }
++  aOut.Truncate();
++  aOut.Append(kBundledKeyPrefix);
++  aOut.Append(aLowerKey);
++}
++
++/* static */
++nsDependentCSubstring gfxPlatformFontList::StripBundledKey(
++    const nsACString& aKey) {
++  if (!aKey.IsEmpty() && aKey.First() == kBundledKeyPrefix) {
++    return Substring(aKey, 1);
++  }
++  return Substring(aKey, 0);
++}
++
++/* static */
++void gfxPlatformFontList::ResolveSpoofedOSAlias(nsACString& aLowerKey) {
++  struct AliasEntry {
++    const char* from;
++    const char* to;
++  };
++  static const AliasEntry kWinAliases[] = {
++      {"courier", "courier new"},
++      {"helvetica", "arial"},
++      {"ms sans serif", "microsoft sans serif"},
++      {"small fonts", "arial"},
++      {"ms serif", "times new roman"},
++      {"roman", "times new roman"},
++      {"times", "times new roman"},
++      {"calibri light", "calibri"},
++      {"candara light", "candara"},
++      {"corbel light", "corbel"},
++      {"leelawadee ui semilight", "leelawadee ui"},
++      {"nirmala text semilight", "nirmala ui"},
++      {"nirmala ui semilight", "nirmala ui"},
++  };
++  static const AliasEntry kMacAliases[] = {
++      {"american typewriter semibold", "american typewriter"},
++      {"apple sd gothic neo extrabold", "apple sd gothic neo"},
++      {"futura bold", "futura"},
++      {"inaimathi bold", "inaimathi"},
++      {"kohinoor devanagari medium", "kohinoor devanagari"},
++      {"noto sans canadian aboriginal regular", "noto sans canadian aboriginal"},
++      {"stix two math regular", "stix two math"},
++      {"stix two text regular", "stix two text"},
++  };
++  static const AliasEntry kLinAliases[] = {
++      {"arial", "liberation sans"},
++      {"arial narrow", "liberation sans narrow"},
++      {"helvetica", "liberation sans"},
++      {"helvetica narrow", "nimbus sans narrow"},
++      {"times", "liberation serif"},
++      {"times new roman", "liberation serif"},
++      {"courier", "liberation mono"},
++      {"courier new", "liberation mono"},
++      {"calibri", "carlito"},
++      {"cambria", "caladea"},
++      {"palatino", "p052"},
++      {"palatino linotype", "p052"},
++      {"bookman old style", "urw bookman"},
++      {"century schoolbook", "c059"},
++      {"avant garde", "urw gothic"},
++      {"zapf chancery", "z003"},
++      {"symbol", "standard symbols ps"},
++  };
++  const AliasEntry* entries = nullptr;
++  size_t count = 0;
++  switch (MaskConfig::GetSpoofedOS()) {
++    case MaskConfig::SpoofedOS::Windows:
++      entries = kWinAliases;
++      count = std::size(kWinAliases);
++      break;
++    case MaskConfig::SpoofedOS::MacOS:
++      entries = kMacAliases;
++      count = std::size(kMacAliases);
++      break;
++    case MaskConfig::SpoofedOS::Linux:
++      entries = kLinAliases;
++      count = std::size(kLinAliases);
++      break;
++    default:
++      return;
++  }
++  for (size_t i = 0; i < count; ++i) {
++    if (aLowerKey.EqualsASCII(entries[i].from)) {
++      aLowerKey.AssignASCII(entries[i].to);
++      return;
++    }
++  }
++}
++
+ // Used if a stylo thread wants to trigger InitOtherFamilyNames in the main
+ // process: we can't do IPC from the stylo thread so we post this to the main
+ // thread instead.
+@@ -1083,6 +1210,12 @@ already_AddRefed<gfxFontEntry> gfxPlatformFontList::LookupInSharedFaceNameList(
+     WidthRange aWidthForEntry, SlantStyleRange aStyleForEntry) {
+   nsAutoCString keyName(aFaceName);
+   ToLowerCase(keyName);
++  const bool isolated = IsIsolatedContent(aFontVisibilityProvider);
++  if (isolated) {
++    nsAutoCString bundledKey;
++    MakeBundledKey(keyName, bundledKey);
++    keyName = bundledKey;
++  }
+   fontlist::FontList* list = SharedFontList();
+   fontlist::Family* family = nullptr;
+   fontlist::Face* face = nullptr;
+@@ -1101,6 +1234,9 @@ already_AddRefed<gfxFontEntry> gfxPlatformFontList::LookupInSharedFaceNameList(
+   if (!face || !family) {
+     return nullptr;
+   }
++  if (isolated && !family->IsBundled()) {
++    return nullptr;
++  }
+   FontVisibility level = aFontVisibilityProvider
+                              ? aFontVisibilityProvider->GetFontVisibility()
+                              : FontVisibility::User;
+@@ -1462,7 +1598,9 @@ already_AddRefed<gfxFont> gfxPlatformFontList::GlobalFontFallback(
+   // family still drops through to the cmap scan, which is what the forced path
+   // used to do for every character.
+   const bool maskedFontList = MaskedFontListAppliesTo(aFontVisibilityProvider);
+-  bool useCmaps = IsFontFamilyWhitelistActive() ||
++  const bool isolationActive = IsFontIsolationActive();
++  const bool isolatedContent = IsIsolatedContent(aFontVisibilityProvider);
++  bool useCmaps = isolatedContent || IsFontFamilyWhitelistActive() ||
+                   gfxPlatform::GetPlatform()->UseCmapsDuringSystemFallback();
+   FontVisibility level = aFontVisibilityProvider
+                              ? aFontVisibilityProvider->GetFontVisibility()
+@@ -1524,13 +1662,23 @@ already_AddRefed<gfxFont> gfxPlatformFontList::GlobalFontFallback(
+     if (families) {
+       for (uint32_t i = 0; i < SharedFontList()->NumFamilies(); i++) {
+         fontlist::Family& family = families[i];
++        if (isolationActive) {
++          if (isolatedContent && !family.IsBundled()) {
++            continue;
++          }
++          if (!isolatedContent && family.IsBundled()) {
++            continue;
++          }
++        }
+         if (!IsVisibleToCSS(family, level)) {
+           continue;
+         }
+-        if (maskedFontList &&
+-            MaskedFontListBlocks(aFontVisibilityProvider,
+-                                 family.Key().AsString(SharedFontList()))) {
+-          continue;
++        if (maskedFontList) {
++          nsAutoCString rawKey(
++              StripBundledKey(family.Key().AsString(SharedFontList())));
++          if (MaskedFontListBlocks(aFontVisibilityProvider, rawKey)) {
++            continue;
++          }
+         }
+         if (!family.IsFullyInitialized() &&
+             StaticPrefs::gfx_font_rendering_fallback_async() &&
+@@ -1820,7 +1968,15 @@ bool gfxPlatformFontList::FindAndAddFamiliesLocked(
+   }
+ 
+   if (SharedFontList()) {
+-    fontlist::Family* family = SharedFontList()->FindFamily(key);
++    const bool isolated = IsIsolatedContent(aFontVisibilityProvider);
++    nsAutoCString lookupKey(key);
++    if (isolated) {
++      ResolveSpoofedOSAlias(lookupKey);
++      nsAutoCString bundledKey;
++      MakeBundledKey(lookupKey, bundledKey);
++      lookupKey = bundledKey;
++    }
++    fontlist::Family* family = SharedFontList()->FindFamily(lookupKey);
+     // If not found, and other family names have not yet been initialized,
+     // initialize the rest of the list and try again. This is done lazily
+     // since reading name table entries is expensive.
+@@ -1841,24 +1997,32 @@ bool gfxPlatformFontList::FindAndAddFamiliesLocked(
+             break;
+           }
+         }
+-        if (index <= 0 ||
+-            !SharedFontList()->FindFamily(nsAutoCString(key.get(), index))) {
++        nsAutoCString baseKey;
++        if (index > 0) {
++          nsDependentCSubstring baseSub(key.get(), index);
++          if (isolated) {
++            MakeBundledKey(baseSub, baseKey);
++          } else {
++            baseKey.Assign(baseSub);
++          }
++        }
++        if (index <= 0 || !SharedFontList()->FindFamily(baseKey)) {
+           triggerLoading = false;
+         }
+       }
+       if (triggerLoading) {
+         if (InitOtherFamilyNames(mayDefer)) {
+-          family = SharedFontList()->FindFamily(key);
++          family = SharedFontList()->FindFamily(lookupKey);
+         }
+       }
+       if (!family && !mOtherFamilyNamesInitialized &&
+           !(aFlags & FindFamiliesFlags::eNoAddToNamesMissedWhenSearching)) {
+-        AddToMissedNames(key);
++        AddToMissedNames(lookupKey);
+       }
+     }
+     // Check whether the family we found is actually allowed to be looked up,
+     // according to current font-visibility prefs.
+-    if (family) {
++    if (family && (!isolated || family->IsBundled())) {
+       bool visible = IsVisibleToCSS(*family, visibilityLevel);
+       if (visible || (allowHidden && family->IsHidden())) {
+         aOutput->AppendElement(FamilyAndGeneric(family, aGeneric));
+@@ -2315,6 +2479,17 @@ static MaskConfig::SpoofedOS SystemUISpoofedOS(
+   const auto os = mozilla::dom::NavigatorManager::GetSpoofedOS(
+       mozilla::dom::RoverfoxStorageManager::UserContextId(doc));
+   switch (os) {
++    case SpoofedOS::MacOS:
++    case SpoofedOS::Windows:
++    case SpoofedOS::Linux:
++      if (gfxPlatformFontList::IsFontIsolationActive()) {
++        return os;
++      }
++      break;
++    default:
++      break;
++  }
++  switch (os) {
+ #ifndef XP_MACOSX
+     case SpoofedOS::MacOS:
+ #endif
+diff --git a/gfx/thebes/gfxPlatformFontList.h b/gfx/thebes/gfxPlatformFontList.h
+index f8a5f8b..0d3fcad 100644
+--- a/gfx/thebes/gfxPlatformFontList.h
++++ b/gfx/thebes/gfxPlatformFontList.h
+@@ -662,6 +662,17 @@ class gfxPlatformFontList : public gfxFontInfoLoader {
+       FontVisibilityProvider* aFontVisibilityProvider,
+       const nsACString& aLowercaseFamily);
+ 
++  // Sailfox: full dual-namespace font isolation.
++  // Bundled font families live in SharedFontList under key prefix '\x01'
++  // (mBundled = true), while host system families keep unprefixed keys
++  // (mBundled = false) strictly for Chrome UI.
++  static constexpr char kBundledKeyPrefix = '\x01';
++  static bool IsFontIsolationActive();
++  static bool IsIsolatedContent(FontVisibilityProvider* aFontVisibilityProvider);
++  static void ResolveSpoofedOSAlias(nsACString& aLowerKey);
++  static void MakeBundledKey(const nsACString& aLowerKey, nsACString& aOut);
++  static nsDependentCSubstring StripBundledKey(const nsACString& aKey);
++
+   static void FontWhitelistPrefChanged(const char* aPref, void* aClosure);
+ 
+   bool AddWithLegacyFamilyName(const nsACString& aLegacyName,
