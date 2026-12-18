@@ -404,14 +404,97 @@ export class TargetRegistry {
     target.closeCrashedTab();
   }
 
-  async newPage({browserContextId}) {
-    const result = globalNewPageChain.then(() => this._newPageInternal({browserContextId}));
+  _getWindowId(win) {
+    if (!this._windowIds)
+      this._windowIds = new WeakMap();
+    let id = this._windowIds.get(win);
+    if (!id) {
+      id = helper.generateId();
+      this._windowIds.set(win, id);
+    }
+    return id;
+  }
+
+  _findBrowserWindow(windowId) {
+    if (windowId) {
+      const enumerator = Services.wm.getEnumerator("navigator:browser");
+      while (enumerator.hasMoreElements()) {
+        const win = enumerator.getNext();
+        if (win && !win.closed && this._getWindowId(win) === String(windowId))
+          return win;
+      }
+      throw new Error(`Window not found: ${windowId}`);
+    }
+    const recent = Services.wm.getMostRecentWindow("navigator:browser");
+    if (recent && !recent.closed && recent.gBrowser)
+      return recent;
+    return null;
+  }
+
+  async listWindows() {
+    const mostRecent = Services.wm.getMostRecentWindow("navigator:browser");
+    const windows = [];
+    const enumerator = Services.wm.getEnumerator("navigator:browser");
+    while (enumerator.hasMoreElements()) {
+      const win = enumerator.getNext();
+      if (!win || win.closed || !win.gBrowser)
+        continue;
+      const tabIds = [];
+      for (const b of win.gBrowser.browsers) {
+        const target = this._browserToTarget.get(b);
+        if (target)
+          tabIds.push(target.id());
+      }
+      windows.push({
+        windowId: this._getWindowId(win),
+        title: win.document?.title || "",
+        active: win === mostRecent,
+        tabIds,
+      });
+    }
+    return windows;
+  }
+
+  async focusWindow({windowId}) {
+    const win = this._findBrowserWindow(windowId);
+    if (!win)
+      throw new Error(`Window not found: ${windowId}`);
+    win.focus();
+  }
+
+  async closeWindow({windowId}) {
+    const win = this._findBrowserWindow(windowId);
+    if (!win)
+      throw new Error(`Window not found: ${windowId}`);
+    win.close();
+  }
+
+  async newPage({browserContextId, newWindow, windowId}) {
+    const result = globalNewPageChain.then(() => this._newPageInternal({browserContextId, newWindow, windowId}));
     globalNewPageChain = result.catch(error => { /* swallow errors to keep chain running */ });
     return result;
   }
 
-  async _newPageInternal({browserContextId}) {
+  async _newPageInternal({browserContextId, newWindow = true, windowId}) {
     const browserContext = this.browserContextForId(browserContextId);
+    if (newWindow === false) {
+      const existingWindow = this._findBrowserWindow(windowId);
+      if (existingWindow && !existingWindow.closed && existingWindow.gBrowser) {
+        const tab = existingWindow.gBrowser.addTab('about:blank', {
+          triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
+          userContextId: browserContext.userContextId,
+        });
+        existingWindow.gBrowser.selectedTab = tab;
+        const tabBrowser = tab.linkedBrowser;
+        let tabTarget = this._browserToTarget.get(tabBrowser);
+        while (!tabTarget) {
+          await helper.awaitEvent(this, TargetRegistry.Events.TargetCreated);
+          tabTarget = this._browserToTarget.get(tabBrowser);
+        }
+        tabBrowser.focus();
+        return tabTarget.id();
+      }
+    }
     const features = "chrome,dialog=no,all";
     // See _callWithURIToLoad in browser.js for the structure of window.arguments
     // window.arguments[1]: unused (bug 871161)
