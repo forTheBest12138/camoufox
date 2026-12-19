@@ -559,8 +559,8 @@ index 780964a..c08fb17 100644
 +    nsCString mPsName;
 +    nsCString mStyleName;
 +    int32_t mWeight = 400;
-+    WidthRange mWidth{FontWidth::NORMAL};
-+    SlantStyleRange mStyle{FontSlantStyle::NORMAL};
++    WidthRange mWidth{mozilla::FontWidth::NORMAL};
++    SlantStyleRange mStyle{mozilla::FontSlantStyle::NORMAL};
 +    bool mFixedPitch = false;
 +  };
 +  void CollectBundledFamilies(
