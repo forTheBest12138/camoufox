@@ -449,13 +449,15 @@ function isProtectedPref(name) {
 }
 
 function wrapPrefBranch(branch, branchPrefix = "") {
-  return new Proxy(branch, {
-    get(target, prop) {
+  // Use a plain empty object as the Proxy target so XPCOM non-writable /
+  // non-configurable interface methods do not trigger JS Proxy invariant errors.
+  return new Proxy(Object.create(null), {
+    get(_proxyTarget, prop) {
       if (prop === "getBranch" || prop === "getDefaultBranch") {
         return (subPrefix = "") =>
-          wrapPrefBranch(target[prop](subPrefix), branchPrefix + subPrefix);
+          wrapPrefBranch(branch[prop](subPrefix), branchPrefix + subPrefix);
       }
-      const value = target[prop];
+      const value = branch[prop];
       if (typeof value !== "function")
         return value;
       if (PREF_WRITE_METHODS.has(String(prop))) {
@@ -466,22 +468,28 @@ function wrapPrefBranch(branch, branchPrefix = "") {
               `Blocked modification of risk-control/anti-fingerprint preference "${fullName}" in Browser.evalPrivileged`
             );
           }
-          return value.call(target, prefName, ...rest);
+          return value.call(branch, prefName, ...rest);
         };
       }
-      return value.bind(target);
+      return value.bind(branch);
+    },
+    has(_proxyTarget, prop) {
+      return prop in branch;
     },
   });
 }
 
 function createGuardedServices() {
   const guardedPrefs = wrapPrefBranch(Services.prefs);
-  return new Proxy(Services, {
-    get(target, prop) {
+  return new Proxy(Object.create(null), {
+    get(_proxyTarget, prop) {
       if (prop === "prefs")
         return guardedPrefs;
-      const value = target[prop];
-      return typeof value === "function" ? value.bind(target) : value;
+      const value = Services[prop];
+      return typeof value === "function" ? value.bind(Services) : value;
+    },
+    has(_proxyTarget, prop) {
+      return prop in Services;
     },
   });
 }
