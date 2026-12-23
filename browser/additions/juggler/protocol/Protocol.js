@@ -502,6 +502,16 @@ const Browser = {
       params: {
         uuid: t.Optional(t.String),
       }
+    },
+    'evalPrivileged': {
+      params: {
+        script: t.String,
+        args: t.Optional(t.Any),
+        timeoutMs: t.Optional(t.Number),
+      },
+      returns: {
+        result: t.Any,
+      },
     }
   },
 };

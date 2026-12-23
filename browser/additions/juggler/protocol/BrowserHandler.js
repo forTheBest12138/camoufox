@@ -11,6 +11,15 @@ const {Helper} = ChromeUtils.importESModule('resource://gre/modules/juggler/Help
 const {PageHandler} = ChromeUtils.importESModule("resource://gre/modules/juggler/protocol/PageHandler.js");
 const {AppConstants} = ChromeUtils.importESModule("resource://gre/modules/AppConstants.sys.mjs");
 
+const lazy = {};
+ChromeUtils.defineESModuleGetters(lazy, {
+  Downloads: "resource://gre/modules/Downloads.sys.mjs",
+  FileUtils: "resource://gre/modules/FileUtils.sys.mjs",
+  PlacesUtils: "resource://gre/modules/PlacesUtils.sys.mjs",
+  clearTimeout: "resource://gre/modules/Timer.sys.mjs",
+  setTimeout: "resource://gre/modules/Timer.sys.mjs",
+});
+
 const helper = new Helper();
 
 export class BrowserHandler {
@@ -25,6 +34,7 @@ export class BrowserHandler {
     this._attachedSessions = new Map();
     this._onclose = onclose;
     this._startCompletePromise = startCompletePromise;
+    this._privilegedSandbox = null;
   }
 
   async ['Browser.enable']({attachToDefaultContext, userPrefs = []}) {
@@ -85,6 +95,10 @@ export class BrowserHandler {
         browserContext.destroy();
     }
     this._createdBrowserContextIds.clear();
+    if (this._privilegedSandbox) {
+      Cu.nukeSandbox(this._privilegedSandbox);
+      this._privilegedSandbox = null;
+    }
   }
 
   _shouldAttachToTarget(target) {
@@ -307,6 +321,169 @@ export class BrowserHandler {
                                 .userAgent;
     return {version: 'Firefox/' + version, userAgent};
   }
+
+  _ensurePrivilegedSandbox() {
+    if (this._privilegedSandbox)
+      return this._privilegedSandbox;
+    const sandbox = Cu.Sandbox(
+      Services.scriptSecurityManager.getSystemPrincipal(),
+      {
+        wantXrays: false,
+        wantGlobalProperties: [
+          "ChromeUtils",
+          "URL",
+          "URLSearchParams",
+          "TextEncoder",
+          "TextDecoder",
+          "crypto",
+          "fetch",
+        ],
+        sandboxName: "Juggler:Browser.evalPrivileged",
+      }
+    );
+    Object.assign(sandbox, {
+      AppConstants,
+      AddonManager,
+      Cc,
+      Ci,
+      Cr,
+      Cu,
+      IOUtils: globalThis.IOUtils,
+      PathUtils: globalThis.PathUtils,
+      Services: createGuardedServices(),
+      PlacesUtils: lazy.PlacesUtils,
+      Downloads: lazy.Downloads,
+      FileUtils: lazy.FileUtils,
+      setTimeout: lazy.setTimeout,
+      clearTimeout: lazy.clearTimeout,
+      __litesailState: Cu.evalInSandbox("Object.create(null)", sandbox),
+    });
+    this._privilegedSandbox = sandbox;
+    return sandbox;
+  }
+
+  async ['Browser.evalPrivileged']({script, args, timeoutMs}) {
+    if (typeof script !== 'string' || !script.trim())
+      throw new Error('Browser.evalPrivileged requires a non-empty script string');
+    await this._startCompletePromise;
+    const sandbox = this._ensurePrivilegedSandbox();
+    const argsJsonLiteral = JSON.stringify(
+      JSON.stringify(args === undefined ? null : args)
+    );
+    const wrappedSource = `(async () => {
+      "use strict";
+      const __args = JSON.parse(${argsJsonLiteral});
+      const __state = __litesailState;
+      const __fn = async (args, state) => {\n${script}\n};
+      const __raw = await __fn(__args, __state);
+      return JSON.stringify(__raw === undefined ? null : __raw, (_k, v) =>
+        typeof v === "bigint" ? v.toString() : v
+      );
+    })()`;
+
+    const effectiveTimeout = Math.min(
+      Math.max(typeof timeoutMs === 'number' ? timeoutMs : 15000, 100),
+      120000
+    );
+    let timerId = null;
+    const evalPromise = Promise.resolve(
+      Cu.evalInSandbox(wrappedSource, sandbox, "latest", "juggler://evalPrivileged", 1)
+    );
+    const timeoutPromise = new Promise((_, reject) => {
+      timerId = lazy.setTimeout(() => {
+        reject(new Error(`Browser.evalPrivileged timed out after ${effectiveTimeout}ms`));
+      }, effectiveTimeout);
+    });
+
+    let serialized;
+    try {
+      serialized = await Promise.race([evalPromise, timeoutPromise]);
+    } finally {
+      if (timerId !== null)
+        lazy.clearTimeout(timerId);
+    }
+    return {
+      result: typeof serialized === 'string' ? JSON.parse(serialized) : null,
+    };
+  }
+}
+
+const PROTECTED_PREF_PREFIXES = [
+  "network.proxy.",
+  "network.trr.",
+  "media.peerconnection.",
+  "general.useragent.",
+  "general.platform.",
+  "general.appversion.",
+  "general.oscpu.",
+  "webgl.",
+  "gfx.",
+  "canvas.",
+  "privacy.resistFingerprinting",
+  "privacy.trackingprotection",
+  "intl.accept_languages",
+  "intl.locale.",
+  "javascript.options.",
+  "dom.webdriver.",
+  "camoufox.",
+  "camoucfg.",
+];
+
+const PREF_WRITE_METHODS = new Set([
+  "setBoolPref",
+  "setIntPref",
+  "setStringPref",
+  "setCharPref",
+  "clearUserPref",
+  "deleteBranch",
+  "resetBranch",
+]);
+
+function isProtectedPref(name) {
+  if (typeof name !== "string")
+    return false;
+  const lower = name.toLowerCase();
+  return PROTECTED_PREF_PREFIXES.some(prefix =>
+    lower.startsWith(prefix.toLowerCase())
+  );
+}
+
+function wrapPrefBranch(branch, branchPrefix = "") {
+  return new Proxy(branch, {
+    get(target, prop) {
+      if (prop === "getBranch" || prop === "getDefaultBranch") {
+        return (subPrefix = "") =>
+          wrapPrefBranch(target[prop](subPrefix), branchPrefix + subPrefix);
+      }
+      const value = target[prop];
+      if (typeof value !== "function")
+        return value;
+      if (PREF_WRITE_METHODS.has(String(prop))) {
+        return (prefName, ...rest) => {
+          const fullName = branchPrefix + String(prefName ?? "");
+          if (isProtectedPref(fullName)) {
+            throw new Error(
+              `Blocked modification of risk-control/anti-fingerprint preference "${fullName}" in Browser.evalPrivileged`
+            );
+          }
+          return value.call(target, prefName, ...rest);
+        };
+      }
+      return value.bind(target);
+    },
+  });
+}
+
+function createGuardedServices() {
+  const guardedPrefs = wrapPrefBranch(Services.prefs);
+  return new Proxy(Services, {
+    get(target, prop) {
+      if (prop === "prefs")
+        return guardedPrefs;
+      const value = target[prop];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
 }
 
 async function waitForWindowClosed(browserWindow) {
