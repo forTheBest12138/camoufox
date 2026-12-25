@@ -839,6 +839,10 @@ export class PageTarget {
     this._tab = tab;
     this._linkedBrowser = tab.linkedBrowser;
     this._browserContext = browserContext;
+    this._inputChain = Promise.resolve();
+    try {
+      this._linkedBrowser.renderLayers = true;
+    } catch (e) {}
     this._viewportSize = undefined;
     this._zoom = 1;
     this._initialDPPX = this._linkedBrowser.browsingContext.overrideDPPX;
@@ -945,6 +949,31 @@ export class PageTarget {
       }
     });
     globalTabAndWindowActivationChain = result.catch(error => { /* swallow errors to keep chain running */ });
+    return result;
+  }
+
+  async runSerialized(callback = () => {}) {
+    // Serialize input per tab without focusing the window or switching the
+    // selected tab so multiple tabs/windows automate truly in parallel.
+    const result = this._inputChain.then(async () => {
+      try {
+        if (this._linkedBrowser && !this._linkedBrowser.renderLayers)
+          this._linkedBrowser.renderLayers = true;
+      } catch (e) {}
+      let timer;
+      const expired = new Promise(resolve => {
+        timer = setTimeout(() => resolve(kSlotExpired), kActivationSlotBudgetMs);
+      });
+      try {
+        if (await Promise.race([callback(), expired]) === kSlotExpired) {
+          dump(`[juggler] WARN per-target input slot exceeded ` +
+               `${kActivationSlotBudgetMs}ms; advancing the chain without it\n`);
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    });
+    this._inputChain = result.catch(() => { /* swallow errors to keep chain running */ });
     return result;
   }
 
@@ -1603,6 +1632,10 @@ export class PageTarget {
     this._browserContext.pages.delete(this);
     this._registry._browserToTarget.delete(this._linkedBrowser);
     this._registry._browserIdToTarget.delete(this._linkedBrowser.browsingContext.browserId);
+    try {
+      if (this._tab && !this._tab.selected && this._linkedBrowser)
+        this._linkedBrowser.renderLayers = false;
+    } catch (e) {}
     try {
       helper.removeListeners(this._eventListeners);
     } catch (e) {

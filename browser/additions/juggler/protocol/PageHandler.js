@@ -759,27 +759,13 @@ export class PageHandler {
   }
 
   async ['Page.reload']() {
-    await this._pageTarget.activateAndRun(() => {
-      const browser = this._pageTarget._tab.linkedBrowser;
-      // Camoucat: Firefox 146's Browser:Reload command is a no-op on about:blank
-      // (no history entry to reload). Fall back to a forced reloadWithFlags via
-      // browsingContext so the load event still fires and init scripts run.
-      try {
-        const uri = browser.currentURI?.spec;
-        if (uri === 'about:blank' || !uri) {
-          const bc = browser.browsingContext;
-          if (bc && typeof bc.reload === 'function') {
-            const Ci = Components.interfaces;
-            bc.reload(Ci.nsIWebNavigation.LOAD_FLAGS_NONE);
-            return;
-          }
-        }
-      } catch (e) {
-        dump(`juggler: reload-fallback failed: ${e}\n`);
-      }
-      const doc = browser.ownerDocument;
-      doc.getElementById('Browser:Reload').doCommand();
-    });
+    const browser = this._pageTarget._tab.linkedBrowser;
+    const bc = browser.browsingContext;
+    if (bc && typeof bc.reload === 'function') {
+      bc.reload(Ci.nsIWebNavigation.LOAD_FLAGS_NONE);
+      return;
+    }
+    browser.reload();
   }
 
   async ['Page.describeNode'](options) {
@@ -981,23 +967,28 @@ export class PageHandler {
     const win = this._pageTarget._window;
     const eventArgs = {button, clickCount, modifiers, buttons};
     const sendEvents = async (types, at = {x, y}) => {
-      // 1. Scroll element to the desired location first; the coordinates are relative to the element.
-      this._pageTarget._linkedBrowser.scrollRectIntoViewIfNeeded(x, y, 0, 0);
-      // 2. Make sure compositor is flushed after scrolling.
-      if (win.windowUtils.flushApzRepaints())
-        await helper.awaitTopicWithin('apz-repaints-flushed', kAckDeadlineMs);
-      // 3. Get element's bounding box in the browser after the scroll is completed.
-      //    MouseDispatch owns every conversion from these relative coordinates to
-      //    absolute ones, and every wait for a renderer ack.
-      //
-      //    Camoucat: measured AFTER the await above, synchronously before the
-      //    dispatch. The rect was previously taken before it, and the chrome can
-      //    change height during that wait (the toolbar grows 1 px when a
-      //    startup addon's button lands): a relative y of 0 then dispatched at
-      //    the stale top, one row above the content, arrived in the renderer as
-      //    an exit event at client y == -1, produced no ack, and the page saw no
-      //    mousemove (tests/playwright/patches/near-edge-mouse-deadlock.py, ~1 in 25 runs).
-      const dispatch = MouseDispatch.forBrowser(win, this._pageTarget._linkedBrowser, eventArgs);
+      const isForeground = this._pageTarget._linkedBrowser === win.gBrowser?.selectedBrowser;
+      if (isForeground) {
+        // 1. Scroll element to the desired location first; the coordinates are relative to the element.
+        this._pageTarget._linkedBrowser.scrollRectIntoViewIfNeeded(x, y, 0, 0);
+        // 2. Make sure compositor is flushed after scrolling.
+        if (win.windowUtils.flushApzRepaints())
+          await helper.awaitTopicWithin('apz-repaints-flushed', kAckDeadlineMs);
+      }
+      // 3. Route directly to the target browser (or cross-site OOPIF frame)
+      //    using content-relative coordinates.
+      let targetWindowGlobal = null;
+      let targetX = at.x;
+      let targetY = at.y;
+      if (this._hosts.size) {
+        const hit = await this._hostAtPoint(at.x, at.y);
+        if (hit.host?.frameHost) {
+          targetWindowGlobal = hit.host.frameHost.windowGlobal?.() || null;
+          targetX = hit.x;
+          targetY = hit.y;
+        }
+      }
+      const dispatch = MouseDispatch.forBrowser(win, this._pageTarget._linkedBrowser, eventArgs, targetWindowGlobal);
 
       // A move is acked when the renderer queues it (mousequeued); _sendMove
       // tracks when the page gets it (mousemove, at the refresh tick).
@@ -1006,20 +997,20 @@ export class PageHandler {
       const promises = [];
       for (const eventType of types) {
         if (eventType === 'mousemove') {
-          promises.push(this._sendMove(dispatch, watcher, at.x, at.y));
+          promises.push(this._sendMove(dispatch, watcher, targetX, targetY));
         } else {
-          promises.push(dispatch.sendAcked(watcher, eventType, at.x, at.y));
+          promises.push(dispatch.sendAcked(watcher, eventType, targetX, targetY));
         }
       }
       await Promise.all(promises);
       await watcher.dispose();
     };
 
-    // We must switch to proper tab in the tabbed browser so that
-    // 1. Event is dispatched to a proper renderer.
-    // 2. We receive an ack from the renderer for the dispatched event.
-    const dispatched = this._pageTarget.activateAndRun(async () => {
-      this._pageTarget.ensureContextMenuClosed();
+    // Dispatch directly to the target browser on a per-tab queue so background
+    // tabs never steal focus or switch the selected tab.
+    const dispatched = this._pageTarget.runSerialized(async () => {
+      if (this._pageTarget._linkedBrowser === win.gBrowser?.selectedBrowser)
+        this._pageTarget.ensureContextMenuClosed();
       // If someone asks us to dispatch mouse event outside of viewport, then we normally would drop it.
       const dispatch = MouseDispatch.forBrowser(win, this._pageTarget._linkedBrowser, eventArgs);
       if (!dispatch.isInViewport(x, y)) {
@@ -1331,19 +1322,29 @@ export class PageHandler {
     };
     const linesX = toLines(deltaX);
     const linesY = toLines(deltaY);
-    await this._pageTarget.activateAndRun(async () => {
-      this._pageTarget.ensureContextMenuClosed();
-
-      // 1. Scroll element to the desired location first; the coordinates are relative to the element.
-      this._pageTarget._linkedBrowser.scrollRectIntoViewIfNeeded(x, y, 0, 0);
-      // 2. Make sure compositor is flushed after scrolling.
+    await this._pageTarget.runSerialized(async () => {
       const win = this._pageTarget._window;
-      if (win.windowUtils.flushApzRepaints())
-        await helper.awaitTopicWithin('apz-repaints-flushed', kAckDeadlineMs);
-      // 3. Measure at dispatch, after the await, like Page.dispatchMouseEvent:
-      //    a wheel at relative y == 0 would otherwise land on the
-      //    chrome/content boundary and scroll the tab strip.
-      MouseDispatch.forBrowser(win, this._pageTarget._linkedBrowser, {modifiers}).sendWheel(x, y, {
+      const isForeground = this._pageTarget._linkedBrowser === win.gBrowser?.selectedBrowser;
+      if (isForeground) {
+        this._pageTarget.ensureContextMenuClosed();
+        // 1. Scroll element to the desired location first; the coordinates are relative to the element.
+        this._pageTarget._linkedBrowser.scrollRectIntoViewIfNeeded(x, y, 0, 0);
+        // 2. Make sure compositor is flushed after scrolling.
+        if (win.windowUtils.flushApzRepaints())
+          await helper.awaitTopicWithin('apz-repaints-flushed', kAckDeadlineMs);
+      }
+      let targetWindowGlobal = null;
+      let targetX = x;
+      let targetY = y;
+      if (this._hosts.size) {
+        const hit = await this._hostAtPoint(x, y);
+        if (hit.host?.frameHost) {
+          targetWindowGlobal = hit.host.frameHost.windowGlobal?.() || null;
+          targetX = hit.x;
+          targetY = hit.y;
+        }
+      }
+      MouseDispatch.forBrowser(win, this._pageTarget._linkedBrowser, {modifiers}, targetWindowGlobal).sendWheel(targetX, targetY, {
         deltaX: linesX,
         deltaY: linesY,
         deltaZ: deltaZ || 0,

@@ -55,6 +55,20 @@ function warnUndelivered(eventType, x, y, box, deadlineMs) {
   );
 }
 
+function _measureBrowserBox(win, linkedBrowser) {
+  let box = linkedBrowser?.getBoundingClientRect?.();
+  if (box && box.width > 0 && box.height > 0)
+    return box;
+  const styleW = parseFloat(linkedBrowser?.style?.width);
+  const styleH = parseFloat(linkedBrowser?.style?.height);
+  if (styleW > 0 && styleH > 0)
+    return {left: 0, top: 0, width: styleW, height: styleH};
+  const selectedBox = win?.gBrowser?.selectedBrowser?.getBoundingClientRect?.();
+  if (selectedBox && selectedBox.width > 0 && selectedBox.height > 0)
+    return {left: 0, top: 0, width: selectedBox.width, height: selectedBox.height};
+  return {left: 0, top: 0, width: win?.innerWidth || 1280, height: win?.innerHeight || 720};
+}
+
 export class MouseDispatch {
   /**
    * @param {Window} win chrome window owning the browser element.
@@ -62,11 +76,13 @@ export class MouseDispatch {
    * @param {object} eventArgs button / clickCount / modifiers / buttons.
    * @param {Element} [browser] the browser element, when the rect is to be
    *     measured again before each dispatch (forBrowser).
+   * @param {object} [targetWindowGlobal] optional OOPIF WindowGlobalParent.
    */
-  constructor(win, boundingBox, {button = 0, clickCount = 0, modifiers = 0, buttons = 0} = {}, browser = null) {
+  constructor(win, boundingBox, {button = 0, clickCount = 0, modifiers = 0, buttons = 0} = {}, browser = null, targetWindowGlobal = null) {
     this._win = win;
     this._args = {button, clickCount, modifiers, buttons};
     this._browser = browser;
+    this._targetWindowGlobal = targetWindowGlobal;
     this._measured(boundingBox);
   }
 
@@ -82,8 +98,8 @@ export class MouseDispatch {
     this._limitY = Math.ceil(boundingBox.top + boundingBox.height) - 1;
   }
 
-  static forBrowser(win, linkedBrowser, eventArgs) {
-    return new MouseDispatch(win, linkedBrowser.getBoundingClientRect(), eventArgs, linkedBrowser);
+  static forBrowser(win, linkedBrowser, eventArgs, targetWindowGlobal = null) {
+    return new MouseDispatch(win, _measureBrowserBox(win, linkedBrowser), eventArgs, linkedBrowser, targetWindowGlobal);
   }
 
   /**
@@ -106,7 +122,7 @@ export class MouseDispatch {
    */
   _remeasure() {
     if (this._browser)
-      this._measured(this._browser.getBoundingClientRect());
+      this._measured(_measureBrowserBox(this._win, this._browser));
   }
 
   get boundingBox() {
@@ -152,6 +168,49 @@ export class MouseDispatch {
     };
   }
 
+  _targetInnerWindowId(targetWindowGlobal = this._targetWindowGlobal) {
+    if (targetWindowGlobal?.innerWindowId)
+      return targetWindowGlobal.innerWindowId;
+    return this._browser?.browsingContext?.currentWindowGlobal?.innerWindowId || 0;
+  }
+
+  _clampRelative(x, y, useBox = true) {
+    if (!useBox)
+      return {x: Math.max(0, x), y: Math.max(0, y)};
+    return {
+      x: Math.min(Math.max(x, 0), Math.max(0, this._box.width - 1)),
+      y: Math.min(Math.max(y, 0), Math.max(0, this._box.height - 1)),
+    };
+  }
+
+  _sendToBrowser(eventType, relX, relY, targetWindowGlobal = this._targetWindowGlobal) {
+    const innerWindowId = this._targetInnerWindowId(targetWindowGlobal);
+    if (!innerWindowId)
+      return 0;
+    const isTopLevel = !targetWindowGlobal ||
+        targetWindowGlobal === this._browser?.browsingContext?.currentWindowGlobal;
+    const {x, y} = this._clampRelative(relX, relY, isTopLevel);
+    return this._win.windowUtils.jugglerSendMouseEventToBrowser(
+      innerWindowId,
+      eventType,
+      x,
+      y,
+      this._args.button,
+      this._args.clickCount,
+      this._args.modifiers,
+      0.0 /* pressure */,
+      // MOZ_SOURCE_MOUSE: a real mouse reports PointerEvent.pointerType "mouse";
+      // MOZ_SOURCE_UNKNOWN (0) surfaces as an empty pointerType, which no OS
+      // input path ever produces (daijro/camoucat#776, microsoft/playwright#38376).
+      this._win.MouseEvent.MOZ_SOURCE_MOUSE /* inputSource */,
+      true /* isDOMEventSynthesized */,
+      false /* isWidgetEventSynthesized */,
+      this._args.buttons,
+      this._win.windowUtils.DEFAULT_MOUSE_POINTER_ID /* pointerIdentifier */,
+      false /* disablePointerEvent */
+    );
+  }
+
   _sendAbsolute(eventType, absX, absY) {
     return this._win.windowUtils.jugglerSendMouseEvent(
       eventType,
@@ -162,9 +221,6 @@ export class MouseDispatch {
       this._args.modifiers,
       false /* aIgnoreRootScrollFrame */,
       0.0 /* pressure */,
-      // MOZ_SOURCE_MOUSE: a real mouse reports PointerEvent.pointerType "mouse";
-      // MOZ_SOURCE_UNKNOWN (0) surfaces as an empty pointerType, which no OS
-      // input path ever produces (daijro/camoucat#776, microsoft/playwright#38376).
       this._win.MouseEvent.MOZ_SOURCE_MOUSE /* inputSource */,
       true /* isDOMEventSynthesized */,
       false /* isWidgetEventSynthesized */,
@@ -225,12 +281,18 @@ export class MouseDispatch {
    */
   async sendAcked(watcher, eventType, x, y, deadlineMs = kAckDeadlineMs) {
     this._remeasure();
+    const isForeground = !this._browser || this._browser === this._win?.gBrowser?.selectedBrowser;
     const {x: absX, y: absY} = this.toAbsolute(x, y);
-    const popup = this._popupAt(absX, absY);
-    // This dispatches to the renderer synchronously.
-    const jugglerEventId = this._sendAbsolute(eventType, absX, absY);
-    // Id 0: the compositor kept the event, dragging a scrollbar with it.
-    if (popup || !jugglerEventId)
+    const popup = isForeground ? this._popupAt(absX, absY) : null;
+    if (popup)
+      return {jugglerEventId: 0, taken: true};
+    // Dispatch directly to the target browser (or OOPIF WindowGlobalParent)
+    // using content-relative coordinates so background tabs never need focus.
+    const jugglerEventId = this._browser
+      ? this._sendToBrowser(eventType, x, y)
+      : this._sendAbsolute(eventType, absX, absY);
+    // Id 0: target not ready or compositor kept the event.
+    if (!jugglerEventId)
       return {jugglerEventId, taken: true};
     // A move reaches the page at the next refresh tick; the renderer acks it
     // on arrival as "mousequeued" (BrowserChild::RecvRealMouseMoveEvent).
@@ -278,6 +340,10 @@ export class MouseDispatch {
    * so there is no ack to wait for.
    */
   parkOffContent() {
+    if (this._browser && this._browser !== this._win?.gBrowser?.selectedBrowser) {
+      this._sendToBrowser('mousecancel', 0, 0);
+      return;
+    }
     this._sendAbsolute('mousemove', 0, 0);
   }
 
@@ -288,24 +354,51 @@ export class MouseDispatch {
    * well as the page's. Unacked: neither is a mouse event the renderer acks.
    */
   leaveWindow(x, y) {
+    if (this._browser) {
+      this._sendToBrowser('mousecancel', x, y);
+      return;
+    }
     const {x: absX, y: absY} = this.toAbsolute(x, y);
     this._sendAbsolute('mousecancel', absX, absY);
   }
 
   enterWindow(x, y) {
+    if (this._browser) {
+      this._sendToBrowser('mouseover', x, y);
+      return;
+    }
     const {x: absX, y: absY} = this.toAbsolute(x, y);
     this._sendAbsolute('mouseover', absX, absY);
   }
 
   /** Wheel events take the same conversion; they are not acked. */
-  sendWheel(x, y, {deltaX, deltaY, deltaZ, deltaMode, lineOrPageDeltaX, lineOrPageDeltaY, nativeNotches = false}) {
-    const {x: absX, y: absY} = this.toAbsolute(x, y);
+  sendWheel(x, y, {deltaX, deltaY, deltaZ, deltaMode, lineOrPageDeltaX, lineOrPageDeltaY, nativeNotches = false}, targetWindowGlobal = this._targetWindowGlobal) {
     const utils = this._win.windowUtils;
     // The widget reads pixel deltas as device pixels. Scale by the chrome
     // window's real ratio, not this._win.devicePixelRatio (MaskConfig spoofs it).
     const scale = deltaMode === 0 /* WheelEvent.DOM_DELTA_PIXEL */
         ? utils.toTopLevelWidgetRect(0, 0, 1, 1).width
         : 1;
+    const innerWindowId = this._targetInnerWindowId(targetWindowGlobal);
+    if (this._browser && innerWindowId) {
+      const isTopLevel = !targetWindowGlobal ||
+          targetWindowGlobal === this._browser?.browsingContext?.currentWindowGlobal;
+      const clamped = this._clampRelative(x, y, isTopLevel);
+      utils.jugglerSendWheelEventToBrowser(
+        innerWindowId,
+        clamped.x,
+        clamped.y,
+        deltaX * scale,
+        deltaY * scale,
+        deltaZ * scale,
+        deltaMode,
+        this._args.modifiers,
+        lineOrPageDeltaX,
+        lineOrPageDeltaY,
+        nativeNotches ? utils.WHEEL_EVENT_NATIVE_NOTCHES : 0);
+      return;
+    }
+    const {x: absX, y: absY} = this.toAbsolute(x, y);
     utils.sendWheelEvent(
       absX,
       absY,

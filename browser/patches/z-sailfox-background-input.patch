@@ -1,0 +1,362 @@
+diff --git a/dom/interfaces/base/nsIDOMWindowUtils.idl b/dom/interfaces/base/nsIDOMWindowUtils.idl
+index fc579a0..62755d0 100644
+--- a/dom/interfaces/base/nsIDOMWindowUtils.idl
++++ b/dom/interfaces/base/nsIDOMWindowUtils.idl
+@@ -345,6 +345,47 @@ interface nsIDOMWindowUtils : nsISupports {
+                          in unsigned long aIdentifier,
+                          in boolean aDisablePointerEvent);
+ 
++  /**
++   * Sailfox: dispatch a synthesized mouse event directly to the content
++   * process backing |aInnerWindowId| using content-relative CSS coordinates
++   * (aX, aY), bypassing chrome window hit-testing, focus changes, and tab
++   * switching. Returns 0 if the target browser is not ready for input.
++   */
++  [can_run_script]
++  unsigned long jugglerSendMouseEventToBrowser(
++                         in unsigned long long aInnerWindowId,
++                         in AString aType,
++                         in float aX,
++                         in float aY,
++                         in long aButton,
++                         in long aClickCount,
++                         in long aModifiers,
++                         in float aPressure,
++                         in unsigned short aInputSourceArg,
++                         in boolean aIsDOMEventSynthesized,
++                         in boolean aIsWidgetEventSynthesized,
++                         in long aButtons,
++                         in unsigned long aIdentifier,
++                         in boolean aDisablePointerEvent);
++
++  /**
++   * Sailfox: dispatch a synthesized wheel event directly to the content
++   * process backing |aInnerWindowId| using content-relative CSS coordinates
++   * (aX, aY). Forces content-process synchronous scrolling (no APZ).
++   */
++  void jugglerSendWheelEventToBrowser(
++                         in unsigned long long aInnerWindowId,
++                         in float aX,
++                         in float aY,
++                         in double aDeltaX,
++                         in double aDeltaY,
++                         in double aDeltaZ,
++                         in unsigned long aDeltaMode,
++                         in long aModifiers,
++                         in long aLineOrPageDeltaX,
++                         in long aLineOrPageDeltaY,
++                         in unsigned long aOptions);
++
+   /** Synthesize a wheel event for a window. The event types supported is only
+    *  wheel.
+    *
+diff --git a/dom/base/nsDOMWindowUtils.cpp b/dom/base/nsDOMWindowUtils.cpp
+index d933801..5b571e1 100644
+--- a/dom/base/nsDOMWindowUtils.cpp
++++ b/dom/base/nsDOMWindowUtils.cpp
+@@ -32,6 +32,8 @@
+ #include "mozilla/dom/Animation.h"
+ #include "mozilla/dom/BindingDeclarations.h"
+ #include "mozilla/dom/BlobBinding.h"
++#include "mozilla/dom/BrowserParent.h"
++#include "mozilla/dom/WindowGlobalParent.h"
+ #include "mozilla/dom/ContentList.h"
+ #include "mozilla/dom/DOMCollectedFramesBinding.h"
+ #include "mozilla/dom/DOMRect.h"
+@@ -757,6 +759,172 @@ nsDOMWindowUtils::JugglerSendMouseEvent(
+   return result.isOk() ? NS_OK : result.unwrapErr();
+ }
+ 
++NS_IMETHODIMP
++nsDOMWindowUtils::JugglerSendMouseEventToBrowser(
++    uint64_t aInnerWindowId, const nsAString& aType, float aX, float aY,
++    int32_t aButton, int32_t aClickCount, int32_t aModifiers, float aPressure,
++    unsigned short aInputSourceArg, bool aIsDOMEventSynthesized,
++    bool aIsWidgetEventSynthesized, int32_t aButtons, uint32_t aIdentifier,
++    bool aDisablePointerEvent, uint32_t* aJugglerEventId) {
++  *aJugglerEventId = 0;
++
++  RefPtr<mozilla::dom::WindowGlobalParent> wgp =
++      mozilla::dom::WindowGlobalParent::GetByInnerWindowId(aInnerWindowId);
++  if (!wgp) {
++    return NS_OK;
++  }
++
++  EventMessage msg;
++  Maybe<WidgetMouseEvent::ExitFrom> exitFrom;
++  bool contextMenuKey = false;
++  if (aType.EqualsLiteral("mousedown")) {
++    msg = eMouseDown;
++  } else if (aType.EqualsLiteral("mouseup")) {
++    msg = eMouseUp;
++  } else if (aType.EqualsLiteral("mousemove")) {
++    msg = eMouseMove;
++  } else if (aType.EqualsLiteral("mouseover")) {
++    msg = eMouseEnterIntoWidget;
++  } else if (aType.EqualsLiteral("mouseout")) {
++    msg = eMouseExitFromWidget;
++    exitFrom = Some(WidgetMouseEvent::ePlatformChild);
++  } else if (aType.EqualsLiteral("mousecancel")) {
++    msg = eMouseExitFromWidget;
++    exitFrom = Some(WidgetMouseEvent::ePlatformTopLevel);
++  } else if (aType.EqualsLiteral("contextmenu")) {
++    msg = eContextMenu;
++    contextMenuKey =
++        !aButton && aInputSourceArg != MouseEvent_Binding::MOZ_SOURCE_TOUCH;
++  } else {
++    return NS_ERROR_FAILURE;
++  }
++
++  RefPtr<PresShell> presShell = GetPresShell();
++  nsPresContext* presContext = presShell ? presShell->GetPresContext() : nullptr;
++  if (!presContext) {
++    return NS_OK;
++  }
++
++  LayoutDeviceIntPoint refPoint =
++      nsContentUtils::ToWidgetPoint(CSSPoint(aX, aY), nsPoint(0, 0), presContext);
++  uint32_t eventId = ++sJugglerEventId;
++
++  if (RefPtr<mozilla::dom::BrowserParent> bp = wgp->GetBrowserParent()) {
++    WidgetMouseEvent mouseEvent(
++        true, msg, nullptr,
++        aIsWidgetEventSynthesized ? WidgetMouseEvent::eSynthesized
++                                  : WidgetMouseEvent::eReal,
++        contextMenuKey ? WidgetMouseEvent::eContextMenuKey
++                       : WidgetMouseEvent::eNormal);
++    mouseEvent.pointerId = aIdentifier;
++    mouseEvent.mModifiers = nsContentUtils::GetWidgetModifiers(aModifiers);
++    mouseEvent.mButton = aButton;
++    mouseEvent.mButtons = aButtons;
++    mouseEvent.mPressure = aPressure;
++    mouseEvent.mInputSource = aInputSourceArg;
++    mouseEvent.mClickCount = aClickCount;
++    mouseEvent.mFlags.mIsSynthesizedForTests = aIsDOMEventSynthesized;
++    mouseEvent.mExitFrom = std::move(exitFrom);
++    mouseEvent.mJugglerEventId = eventId;
++    mouseEvent.convertToPointer = !aDisablePointerEvent;
++    mouseEvent.mRefPoint = refPoint;
++
++    if (bp->SendJugglerMouseEventToChild(mouseEvent)) {
++      *aJugglerEventId = eventId;
++    }
++    return NS_OK;
++  }
++
++  if (wgp->IsInProcess()) {
++    RefPtr<nsGlobalWindowInner> inner =
++        nsGlobalWindowInner::GetInnerWindowWithId(aInnerWindowId);
++    nsCOMPtr<nsIDocShell> docShell = inner ? inner->GetDocShell() : nullptr;
++    RefPtr<PresShell> targetPresShell =
++        docShell ? docShell->GetPresShell() : nullptr;
++    if (!targetPresShell) {
++      return NS_OK;
++    }
++    RefPtr<nsIWidget> widget =
++        targetPresShell->GetRootWidget();
++    if (!widget) {
++      return NS_OK;
++    }
++    LayoutDeviceIntPoint localRefPoint = nsContentUtils::ToWidgetPoint(
++        CSSPoint(aX, aY), nsPoint(0, 0), targetPresShell->GetPresContext());
++
++    SynthesizeMouseEventData mouseEventData;
++    mouseEventData.mIdentifier = aIdentifier;
++    mouseEventData.mButton = aButton;
++    mouseEventData.mButtons.Construct(aButtons);
++    mouseEventData.mClickCount.Construct(aClickCount);
++    mouseEventData.mPressure.Construct(aPressure);
++    mouseEventData.mInputSource = aInputSourceArg;
++    mouseEventData.mModifiers = aModifiers;
++    mouseEventData.mJugglerEventId = eventId;
++
++    SynthesizeMouseEventOptions options;
++    options.mIgnoreRootScrollFrame = false;
++    options.mIsDOMEventSynthesized = aIsDOMEventSynthesized;
++    options.mIsWidgetEventSynthesized = aIsWidgetEventSynthesized;
++    options.mConvertToPointer = !aDisablePointerEvent;
++    options.mIsAsyncEnabled = false;
++    options.mToWindow = true;
++
++    auto result = nsContentUtils::SynthesizeMouseEvent(
++        targetPresShell, widget, aType, localRefPoint, mouseEventData, options,
++        Optional<OwningNonNull<VoidFunction>>{});
++    if (result.isOk()) {
++      *aJugglerEventId = eventId;
++    }
++    return NS_OK;
++  }
++
++  return NS_OK;
++}
++
++NS_IMETHODIMP
++nsDOMWindowUtils::JugglerSendWheelEventToBrowser(
++    uint64_t aInnerWindowId, float aX, float aY, double aDeltaX, double aDeltaY,
++    double aDeltaZ, uint32_t aDeltaMode, int32_t aModifiers,
++    int32_t aLineOrPageDeltaX, int32_t aLineOrPageDeltaY, uint32_t aOptions) {
++  RefPtr<mozilla::dom::WindowGlobalParent> wgp =
++      mozilla::dom::WindowGlobalParent::GetByInnerWindowId(aInnerWindowId);
++  RefPtr<mozilla::dom::BrowserParent> bp =
++      wgp ? wgp->GetBrowserParent() : nullptr;
++  if (!bp) {
++    return NS_OK;
++  }
++
++  nsPresContext* presContext = GetPresContext();
++  if (!presContext) {
++    return NS_OK;
++  }
++
++  WidgetWheelEvent wheelEvent(true, eWheel, nullptr);
++  wheelEvent.mModifiers = nsContentUtils::GetWidgetModifiers(aModifiers);
++  wheelEvent.mDeltaX = aDeltaX;
++  wheelEvent.mDeltaY = aDeltaY;
++  wheelEvent.mDeltaZ = aDeltaZ;
++  wheelEvent.mDeltaMode = aDeltaMode;
++  wheelEvent.mIsMomentum = (aOptions & WHEEL_EVENT_CAUSED_BY_MOMENTUM) != 0;
++  wheelEvent.mIsNoLineOrPageDelta =
++      (aOptions & WHEEL_EVENT_CAUSED_BY_NO_LINE_OR_PAGE_DELTA_DEVICE) != 0;
++  wheelEvent.mCustomizedByUserPrefs =
++      (aOptions & WHEEL_EVENT_CUSTOMIZED_BY_USER_PREFS) != 0;
++  wheelEvent.mLineOrPageDeltaX = aLineOrPageDeltaX;
++  wheelEvent.mLineOrPageDeltaY = aLineOrPageDeltaY;
++  if (aOptions & WHEEL_EVENT_NATIVE_NOTCHES) {
++    wheelEvent.mWheelTicksX = aLineOrPageDeltaX / 3.0;
++    wheelEvent.mWheelTicksY = aLineOrPageDeltaY / 3.0;
++  }
++  wheelEvent.mFlags.mIsSynthesizedForTests = true;
++  wheelEvent.mRefPoint =
++      nsContentUtils::ToWidgetPoint(CSSPoint(aX, aY), nsPoint(0, 0), presContext);
++
++  bp->SendJugglerWheelEventToChild(wheelEvent);
++  return NS_OK;
++}
++
+ NS_IMETHODIMP
+ nsDOMWindowUtils::IsCORSSafelistedRequestHeader(const nsACString& aName,
+                                                 const nsACString& aValue,
+diff --git a/dom/ipc/BrowserParent.h b/dom/ipc/BrowserParent.h
+index df63778..3b20fe4 100644
+--- a/dom/ipc/BrowserParent.h
++++ b/dom/ipc/BrowserParent.h
+@@ -563,6 +563,11 @@ class BrowserParent final : public PBrowserParent,
+ 
+   void SendMouseWheelEvent(WidgetWheelEvent& aEvent);
+ 
++  // Sailfox: background-safe Juggler input dispatch using child-relative
++  // coordinates without mutating chrome cursor/hover/focus state.
++  bool SendJugglerMouseEventToChild(WidgetMouseEvent& aMouseOrPointerEvent);
++  bool SendJugglerWheelEventToChild(WidgetWheelEvent& aEvent);
++
+   mozilla::ipc::IPCResult RecvSynthesizedEventResponse(
+       const uint64_t& aCallbackId);
+ 
+diff --git a/dom/ipc/BrowserParent.cpp b/dom/ipc/BrowserParent.cpp
+index 8b4018f..095cfd6 100644
+--- a/dom/ipc/BrowserParent.cpp
++++ b/dom/ipc/BrowserParent.cpp
+@@ -1750,6 +1750,90 @@ void BrowserParent::SendMouseWheelEvent(WidgetWheelEvent& aEvent) {
+   MOZ_ASSERT(!ret || aEvent.HasBeenPostedToRemoteProcess());
+ }
+ 
++bool BrowserParent::SendJugglerMouseEventToChild(
++    WidgetMouseEvent& aMouseOrPointerEvent) {
++  if (mIsDestroyed || !mIsReadyToHandleInputEvents) {
++    return false;
++  }
++
++  // Coordinates are already child-relative; intentionally do NOT call
++  // TransformParentToChild(), do NOT touch LastMouseRemoteTargetSlot(), and
++  // do NOT call widget->SetCursor() so background tabs never disturb the
++  // foreground tab's cursor or hover state.
++  ScrollableLayerGuid guid;
++  uint64_t blockId = 0;
++  bool isInputPriorityEventEnabled = Manager()->IsInputPriorityEventEnabled();
++  bool ret = false;
++
++  if (eMouseMove == aMouseOrPointerEvent.mMessage) {
++    if (aMouseOrPointerEvent.mReason == WidgetMouseEvent::eSynthesized) {
++      ret = isInputPriorityEventEnabled
++                ? SendSynthMouseMoveEvent(aMouseOrPointerEvent, guid, blockId)
++                : SendNormalPrioritySynthMouseMoveEvent(aMouseOrPointerEvent,
++                                                        guid, blockId);
++    } else if (aMouseOrPointerEvent.mFlags.mIsSynthesizedForTests ||
++               aMouseOrPointerEvent.mMovement) {
++      ret = isInputPriorityEventEnabled
++                ? SendRealMouseMoveEventNoCompress(aMouseOrPointerEvent, guid,
++                                                   blockId)
++                : SendNormalPriorityRealMouseMoveEventNoCompress(
++                      aMouseOrPointerEvent, guid, blockId);
++    } else {
++      ret = isInputPriorityEventEnabled
++                ? SendRealMouseMoveEvent(aMouseOrPointerEvent, guid, blockId)
++                : SendNormalPriorityRealMouseMoveEvent(aMouseOrPointerEvent,
++                                                       guid, blockId);
++    }
++    NS_WARNING_ASSERTION(ret, "SendJugglerMouseEventToChild(move) failed");
++    return ret;
++  }
++
++  if (eMouseEnterIntoWidget == aMouseOrPointerEvent.mMessage ||
++      eMouseExitFromWidget == aMouseOrPointerEvent.mMessage) {
++    ret = isInputPriorityEventEnabled
++              ? SendRealMouseEnterExitWidgetEvent(aMouseOrPointerEvent, guid,
++                                                  blockId)
++              : SendNormalPriorityRealMouseEnterExitWidgetEvent(
++                    aMouseOrPointerEvent, guid, blockId);
++    NS_WARNING_ASSERTION(ret,
++                         "SendJugglerMouseEventToChild(enter/exit) failed");
++    return ret;
++  }
++
++  ret = isInputPriorityEventEnabled
++            ? aMouseOrPointerEvent.mClass == ePointerEventClass
++                  ? SendRealPointerButtonEvent(
++                        *aMouseOrPointerEvent.AsPointerEvent(), guid, blockId)
++                  : SendRealMouseButtonEvent(aMouseOrPointerEvent, guid,
++                                             blockId)
++        : aMouseOrPointerEvent.mClass == ePointerEventClass
++            ? SendNormalPriorityRealPointerButtonEvent(
++                  *aMouseOrPointerEvent.AsPointerEvent(), guid, blockId)
++            : SendNormalPriorityRealMouseButtonEvent(aMouseOrPointerEvent, guid,
++                                                     blockId);
++  NS_WARNING_ASSERTION(ret, "SendJugglerMouseEventToChild(button) failed");
++  return ret;
++}
++
++bool BrowserParent::SendJugglerWheelEventToChild(WidgetWheelEvent& aEvent) {
++  if (mIsDestroyed || !mIsReadyToHandleInputEvents) {
++    return false;
++  }
++
++  // Force content-process synchronous scrolling so background tabs scroll
++  // reliably even when they are not composited to a visible window surface.
++  aEvent.mFlags.mHandledByAPZ = false;
++
++  ScrollableLayerGuid guid;
++  uint64_t blockId = 0;
++  bool ret = Manager()->IsInputPriorityEventEnabled()
++                 ? PBrowserParent::SendMouseWheelEvent(aEvent, guid, blockId)
++                 : PBrowserParent::SendNormalPriorityMouseWheelEvent(
++                       aEvent, guid, blockId);
++  NS_WARNING_ASSERTION(ret, "SendJugglerWheelEventToChild() failed");
++  return ret;
++}
++
+ mozilla::ipc::IPCResult BrowserParent::RecvDispatchWheelEvent(
+     const mozilla::WidgetWheelEvent& aEvent) {
+   NS_ENSURE_TRUE(xpc::IsInAutomation(), IPC_FAIL(this, "Unexpected event"));
+@@ -2582,6 +2666,12 @@ mozilla::ipc::IPCResult BrowserParent::RecvRequestFocus(
+     return IPC_OK();
+   }
+ 
++  // Sailfox: do not let a background tab (no primary frame in chrome deck)
++  // steal focus or blur the foreground tab when clicked programmatically.
++  if (!mFrameElement->GetPrimaryFrame()) {
++    return IPC_OK();
++  }
++
+   nsContentUtils::RequestFrameFocus(*mFrameElement, aCanRaise, aCallerType);
+   return IPC_OK();
+ }
