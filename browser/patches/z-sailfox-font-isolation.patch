@@ -816,7 +816,7 @@ index 837dd1a..12b74ca 100644
  
 +/* static */
 +bool gfxPlatformFontList::GetBundledFontsDir(nsIFile** aOutDir) {
-+  NS_ENSURE_ARG_POINTER(aOutDir);
++  if (!aOutDir) { return false; }
 +  *aOutDir = nullptr;
 +  nsCOMPtr<nsIFile> dir;
 +#ifdef XP_WIN
