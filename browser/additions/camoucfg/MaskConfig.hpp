@@ -1,5 +1,5 @@
 /*
-Helper to extract values from the CAMOU_CONFIG environment variable(s).
+Helper to extract values from the LITESAIL_CONFIG environment variable(s).
 Written by daijro.
 */
 
@@ -58,7 +58,7 @@ inline nlohmann::json LoadJson() {
     int index = 1;
 
     while (true) {
-      std::string envName = "CAMOU_CONFIG_" + std::to_string(index);
+      std::string envName = "LITESAIL_CONFIG_" + std::to_string(index);
       auto partialConfig = get_env_utf8(envName);
       if (!partialConfig) break;
 
@@ -67,8 +67,8 @@ inline nlohmann::json LoadJson() {
     }
 
     if (jsonString.empty()) {
-      // Check for the original CAMOU_CONFIG as fallback
-      auto originalConfig = get_env_utf8("CAMOU_CONFIG");
+      // Check for the original LITESAIL_CONFIG as fallback
+      auto originalConfig = get_env_utf8("LITESAIL_CONFIG");
       if (originalConfig) jsonString = *originalConfig;
     }
 
@@ -78,7 +78,7 @@ inline nlohmann::json LoadJson() {
 
     // Validate
     if (!nlohmann::json::accept(jsonString)) {
-      printf_stderr("ERROR: Invalid JSON passed to CAMOU_CONFIG!\n");
+      printf_stderr("ERROR: Invalid JSON passed to LITESAIL_CONFIG!\n");
       return nlohmann::json{};
     }
 
@@ -314,7 +314,7 @@ inline std::vector<std::string> GetStringListLower(std::string_view key) {
 
 /**
  * The spoofed font family allowlist ("fonts"), lowercased and cached for the
- * lifetime of the process. CAMOU_CONFIG is read once at startup and never
+ * lifetime of the process. LITESAIL_CONFIG is read once at startup and never
  * changes, and the gfx font lookup paths consult this on every family
  * resolution, so re-parsing the JSON per call is not an option.
  * An empty list means no font spoofing is configured.
