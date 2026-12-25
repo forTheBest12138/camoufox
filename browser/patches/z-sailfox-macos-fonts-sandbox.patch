@@ -1,0 +1,49 @@
+diff --git a/security/sandbox/mac/Sandbox.mm b/security/sandbox/mac/Sandbox.mm
+--- a/security/sandbox/mac/Sandbox.mm
++++ b/security/sandbox/mac/Sandbox.mm
+@@ -304,6 +304,7 @@ bool StartMacSandbox(MacSandboxInfo const& aInfo, std::string& aErrorMessage) {
+   // Used for the content process to access to parts of the cache dir.
+   std::string userCacheDir;
+   std::string bundleIDCacheDir;
++  std::string bundledFontsDir;
+ 
+   if (aInfo.type == MacSandboxType_Utility &&
+       aInfo.utilityKind != ipc::SandboxingKind::HW_INFERENCE) {
+@@ -443,6 +444,17 @@ bool StartMacSandbox(MacSandboxInfo const& aInfo, std::string& aErrorMessage) {
+         params.push_back("TESTING_READ_PATH4");
+         params.push_back(aInfo.testingReadPath4.c_str());
+       }
++      // Sailfox: dynamically allow reading realpath of LITESAIL_FONTS_DIR
++      // (or a symlinked Contents/Resources/fonts) inside Content sandbox.
++      const char* envFontsDir = getenv("LITESAIL_FONTS_DIR");
++      std::string fontsCandidate =
++          (envFontsDir && *envFontsDir)
++              ? std::string(envFontsDir)
++              : (aInfo.appPath + "/Contents/Resources/fonts");
++      if (GetRealPath(bundledFontsDir, fontsCandidate.c_str())) {
++        params.push_back("BUNDLED_FONTS_DIR");
++        params.push_back(bundledFontsDir.c_str());
++      }
+ #ifdef DEBUG
+       if (!aInfo.debugWriteDir.empty()) {
+         params.push_back("DEBUG_WRITE_DIR");
+diff --git a/security/sandbox/mac/SandboxPolicyContent.h b/security/sandbox/mac/SandboxPolicyContent.h
+--- a/security/sandbox/mac/SandboxPolicyContent.h
++++ b/security/sandbox/mac/SandboxPolicyContent.h
+@@ -28,6 +28,7 @@ static const char SandboxPolicyContent[] = R"SANDBOX_LITERAL(
+   (define testingReadPath2 (param "TESTING_READ_PATH2"))
+   (define testingReadPath3 (param "TESTING_READ_PATH3"))
+   (define testingReadPath4 (param "TESTING_READ_PATH4"))
++  (define bundledFontsDir (param "BUNDLED_FONTS_DIR"))
+   (define crashPort (param "CRASH_PORT"))
+   (define isRosettaTranslated (param "IS_ROSETTA_TRANSLATED"))
+ 
+@@ -259,6 +260,8 @@ static const char SandboxPolicyContent[] = R"SANDBOX_LITERAL(
+     (allow file-read* file-map-executable (subpath testingReadPath3)))
+   (when testingReadPath4
+     (allow file-read* file-map-executable (subpath testingReadPath4)))
++  (when bundledFontsDir
++    (allow file-read* (subpath bundledFontsDir)))
+ 
+   ; bug 1692220
+   (when userCacheDir
