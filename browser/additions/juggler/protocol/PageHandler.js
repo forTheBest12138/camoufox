@@ -465,27 +465,13 @@ export class PageHandler {
   }
 
   async ['Page.reload']() {
-    await this._pageTarget.activateAndRun(() => {
-      const browser = this._pageTarget._tab.linkedBrowser;
-      // Camoufox: Firefox 146's Browser:Reload command is a no-op on about:blank
-      // (no history entry to reload). Fall back to a forced reloadWithFlags via
-      // browsingContext so the load event still fires and init scripts run.
-      try {
-        const uri = browser.currentURI?.spec;
-        if (uri === 'about:blank' || !uri) {
-          const bc = browser.browsingContext;
-          if (bc && typeof bc.reload === 'function') {
-            const Ci = Components.interfaces;
-            bc.reload(Ci.nsIWebNavigation.LOAD_FLAGS_NONE);
-            return;
-          }
-        }
-      } catch (e) {
-        dump(`juggler: reload-fallback failed: ${e}\n`);
-      }
-      const doc = browser.ownerDocument;
-      doc.getElementById('Browser:Reload').doCommand();
-    });
+    const browser = this._pageTarget._tab.linkedBrowser;
+    const bc = browser.browsingContext;
+    if (bc && typeof bc.reload === 'function') {
+      bc.reload(Ci.nsIWebNavigation.LOAD_FLAGS_NONE);
+      return;
+    }
+    browser.reload();
   }
 
   async ['Page.describeNode'](options) {
@@ -530,11 +516,14 @@ export class PageHandler {
     const win = this._pageTarget._window;
     const eventArgs = {button, clickCount, modifiers, buttons};
     const sendEvents = async (types) => {
-      // 1. Scroll element to the desired location first; the coordinates are relative to the element.
-      this._pageTarget._linkedBrowser.scrollRectIntoViewIfNeeded(x, y, 0, 0);
-      // 2. Make sure compositor is flushed after scrolling.
-      if (win.windowUtils.flushApzRepaints())
-        await helper.awaitTopicWithin('apz-repaints-flushed', kAckDeadlineMs);
+      const isForeground = this._pageTarget._linkedBrowser === win.gBrowser?.selectedBrowser;
+      if (isForeground) {
+        // 1. Scroll element to the desired location first; the coordinates are relative to the element.
+        this._pageTarget._linkedBrowser.scrollRectIntoViewIfNeeded(x, y, 0, 0);
+        // 2. Make sure compositor is flushed after scrolling.
+        if (win.windowUtils.flushApzRepaints())
+          await helper.awaitTopicWithin('apz-repaints-flushed', kAckDeadlineMs);
+      }
       // 3. Get element's bounding box in the browser after the scroll is completed.
       //    MouseDispatch owns every conversion from these relative coordinates to
       //    absolute ones, and every wait for a renderer ack.
@@ -570,11 +559,11 @@ export class PageHandler {
       await watcher.dispose();
     };
 
-    // We must switch to proper tab in the tabbed browser so that
-    // 1. Event is dispatched to a proper renderer.
-    // 2. We receive an ack from the renderer for the dispatched event.
-    await this._pageTarget.activateAndRun(async () => {
-      this._pageTarget.ensureContextMenuClosed();
+    // Dispatch directly to the target browser on a per-tab queue so background
+    // tabs never steal focus or switch the selected tab.
+    await this._pageTarget.runSerialized(async () => {
+      if (this._pageTarget._linkedBrowser === win.gBrowser?.selectedBrowser)
+        this._pageTarget.ensureContextMenuClosed();
       // If someone asks us to dispatch mouse event outside of viewport, then we normally would drop it.
       const dispatch = MouseDispatch.forBrowser(win, this._pageTarget._linkedBrowser, eventArgs);
       if (!dispatch.isInViewport(x, y)) {
@@ -723,16 +712,17 @@ export class PageHandler {
     const pixelLineOrPageDeltaX = deltaX > 0 ? Math.floor(deltaX) : Math.ceil(deltaX);
     const pixelLineOrPageDeltaY = deltaY > 0 ? Math.floor(deltaY) : Math.ceil(deltaY);
 
-    await this._pageTarget.activateAndRun(async () => {
-      this._pageTarget.ensureContextMenuClosed();
-
-      // 1. Scroll element to the desired location first; the coordinates are relative to the element.
-      this._pageTarget._linkedBrowser.scrollRectIntoViewIfNeeded(x, y, 0, 0);
-      // 2. Get element's bounding box in the browser after the scroll is completed.
+    await this._pageTarget.runSerialized(async () => {
       const win = this._pageTarget._window;
-      // 3. Make sure compositor is flushed after scrolling.
-      if (win.windowUtils.flushApzRepaints())
-        await helper.awaitTopicWithin('apz-repaints-flushed', kAckDeadlineMs);
+      const isForeground = this._pageTarget._linkedBrowser === win.gBrowser?.selectedBrowser;
+      if (isForeground) {
+        this._pageTarget.ensureContextMenuClosed();
+        // 1. Scroll element to the desired location first; the coordinates are relative to the element.
+        this._pageTarget._linkedBrowser.scrollRectIntoViewIfNeeded(x, y, 0, 0);
+        // 2. Make sure compositor is flushed after scrolling.
+        if (win.windowUtils.flushApzRepaints())
+          await helper.awaitTopicWithin('apz-repaints-flushed', kAckDeadlineMs);
+      }
       for (let i = 0; i < notchCount; i++) {
         if (i)
           await new Promise(resolve => setTimeout(resolve, 18 + Math.random() * 42));

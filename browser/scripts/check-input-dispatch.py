@@ -26,7 +26,9 @@ CONTENT_ACK_SOURCE = "additions/juggler/content/FrameTree.js"
 # (regex, what the code is doing, files exempt in addition to the chokepoint)
 RULES = [
     (r"\bjugglerSendMouseEvent\s*\(", "dispatches a synthesized mouse event", {CONTENT_DRAG}),
+    (r"\bjugglerSendMouseEventToBrowser\s*\(", "dispatches a targeted mouse event", set()),
     (r"\bsendWheelEvent\s*\(", "dispatches a synthesized wheel event", set()),
+    (r"\bjugglerSendWheelEventToBrowser\s*\(", "dispatches a targeted wheel event", set()),
     (r"\bjugglerEventId\b", "waits for a renderer ack", {CONTENT_ACK_SOURCE}),
     (r"\bboundingBox\s*\.\s*(?:left|top)\b", "does browser-relative coordinate arithmetic", set()),
 ]
