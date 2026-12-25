@@ -33,7 +33,7 @@ index 9385c82..617c69f 100644
 +  // (RenderCompositorHeadlessGL), which accelerated canvas, WebGPU and video
 +  // decoding need. macOS and Windows name the GPU themselves and the blocklist
 +  // judges it as it does headed; on Linux it is the one the launcher gave a
-+  // display-less browser (CAMOU_HEADLESS_RENDER_NODE, see
++  // display-less browser (LITESAIL_HEADLESS_RENDER_NODE, see
 +  // widget/gtk/GfxInfo.cpp).
 +  bool headlessGpu = false;
 +#if defined(XP_MACOSX) || defined(XP_WIN)
@@ -43,7 +43,7 @@ index 9385c82..617c69f 100644
 +  nsCOMPtr<nsIGfxInfo> gfxInfo = components::GfxInfo::Service();
 +  nsCString probedNode;
 +  (void)gfxInfo->GetDrmRenderDevice(probedNode);
-+  const char* renderNode = PR_GetEnv("CAMOU_HEADLESS_RENDER_NODE");
++  const char* renderNode = PR_GetEnv("LITESAIL_HEADLESS_RENDER_NODE");
 +  headlessGpu = renderNode && *renderNode && !PR_GetEnv("DISPLAY") &&
 +                !PR_GetEnv("WAYLAND_DISPLAY");
 +#endif

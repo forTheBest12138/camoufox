@@ -56,14 +56,14 @@ function minimizeMemoryEveryTenthPage() {
 // Camoucat: credentials for a SOCKS5 proxy (RFC 1929). Playwright's server
 // refuses a socks5 proxy that has a username, so the launchers send the proxy
 // without one and hand the credentials to Juggler apart from it:
-//   * launch-level: the CAMOU_PROXY_AUTH environment variable, read once when
+//   * launch-level: the LITESAIL_PROXY_AUTH environment variable, read once when
 //     Juggler starts and then cleared, so processes started later do not
 //     inherit it;
 //   * per context: an init script whose body is
 //     `camoufoxProxyAuth: ({"host": ..., "port": ..., "username": ..., "password": ...});`.
 //     setInitScripts() takes it out, so it never reaches a content process.
 // Either applies only to a SOCKS5 proxy at that host and port.
-const PROXY_AUTH_ENV = 'CAMOU_PROXY_AUTH';
+const PROXY_AUTH_ENV = 'LITESAIL_PROXY_AUTH';
 const PROXY_AUTH_LABEL = 'camoufoxProxyAuth:';
 // Playwright's InitScript wraps each body; see content/FrameTree.js.
 const INIT_SCRIPT_WRAPPER = /^\s*\(\(\)\s*=>\s*\{([\s\S]*)\}\)\(\);?\s*$/;

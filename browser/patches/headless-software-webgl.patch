@@ -191,12 +191,12 @@ index 17709c0..b3a144a 100644
 +  // FEATURE_FAILURE_EGL_LOAD_3 instead of using the display's GLX.
 +  bool headlessEgl = false;
 +  if (aHeadless) {
-+    // The GPU the launcher named (CAMOU_HEADLESS_RENDER_NODE), as a desktop
++    // The GPU the launcher named (LITESAIL_HEADLESS_RENDER_NODE), as a desktop
 +    // draws on its GPU; with none named, Mesa's software rasterizer, never
 +    // whichever device EGL enumerates first. Mesa's default EGL platform is
 +    // the one it was built for, usually x11, which fails with no server:
 +    // surfaceless needs none, and it has only pbuffer configs.
-+    const char* renderNode = getenv("CAMOU_HEADLESS_RENDER_NODE");
++    const char* renderNode = getenv("LITESAIL_HEADLESS_RENDER_NODE");
 +    if (renderNode && *renderNode) {
 +      headlessEgl = get_egl_status(nullptr, /* aLoadModifiers */ false,
 +                                   EGL_PBUFFER_BIT, renderNode);
@@ -250,10 +250,10 @@ index cac1557..8c07045 100644
    mDrmRenderDevice = std::move(drmRenderDevice);
 +  // Camoucat: glxtest falls back to software GL when the GPU the launcher
 +  // named does not open. Everything else goes by the name, so drop it.
-+  const char* namedNode = PR_GetEnv("CAMOU_HEADLESS_RENDER_NODE");
++  const char* namedNode = PR_GetEnv("LITESAIL_HEADLESS_RENDER_NODE");
 +  if (namedNode && *namedNode && !mDrmRenderDevice.Equals(namedNode)) {
 +    gfxCriticalNote << "Headless GPU " << namedNode << " did not open\n";
-+    PR_SetEnv("CAMOU_HEADLESS_RENDER_NODE=");
++    PR_SetEnv("LITESAIL_HEADLESS_RENDER_NODE=");
 +  }
    mTestType = std::move(testType);
  
@@ -282,13 +282,13 @@ index cac1557..8c07045 100644
    }
  
 +  // Camoucat: a display-less headless launch's WebGL is the GPU the launcher
-+  // named (CAMOU_HEADLESS_RENDER_NODE), which glxtest probed and recorded as
++  // named (LITESAIL_HEADLESS_RENDER_NODE), which glxtest probed and recorded as
 +  // the DRM render device GLLibraryEGL opens; with none named, Mesa's software
 +  // EGL device, the llvmpipe a headed browser on Xvfb gets. Never the first
 +  // device EGL enumerates (NVIDIA's on a mixed host). A headless launch that
 +  // has a display uses that display's GL, as stock does: forcing software
 +  // there hides GLX when EGL will not load.
-+  const char* headlessRenderNode = PR_GetEnv("CAMOU_HEADLESS_RENDER_NODE");
++  const char* headlessRenderNode = PR_GetEnv("LITESAIL_HEADLESS_RENDER_NODE");
 +  if (aFeature == nsIGfxInfo::FEATURE_WEBGL_USE_HARDWARE &&
 +      PR_GetEnv("MOZ_HEADLESS") && !PR_GetEnv("DISPLAY") &&
 +      !PR_GetEnv("WAYLAND_DISPLAY") &&
