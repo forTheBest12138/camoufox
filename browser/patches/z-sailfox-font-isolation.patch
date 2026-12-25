@@ -184,7 +184,7 @@ index 0e338da..d60b078 100644
    RefPtr fe = MakeRefPtr<CTFontEntry>(
        aFace->mDescriptor.AsString(SharedFontList()), aFace->mWeight, false,
        0.0);  // XXX standardFace, sizeHint
-@@ -1891,10 +1988,247 @@ void CoreTextFontList::AddFaceInitData(
+@@ -1891,10 +1988,246 @@ void CoreTextFontList::AddFaceInitData(
    }
  }
  
@@ -192,8 +192,7 @@ index 0e338da..d60b078 100644
 +    nsTArray<fontlist::Family::InitData>& aFamilies) {
 +  mBundledFamilyFaces.Clear();
 +  nsCOMPtr<nsIFile> fontsDir;
-+  if (NS_FAILED(NS_GetSpecialDirectory(NS_GRE_DIR, getter_AddRefs(fontsDir))) ||
-+      NS_FAILED(fontsDir->Append(u"fonts"_ns))) {
++  if (!GetBundledFontsDir(getter_AddRefs(fontsDir))) {
 +    return;
 +  }
 +
@@ -432,7 +431,7 @@ index 0e338da..d60b078 100644
    CrashReporter::AutoRecordAnnotation autoFontName(
        CrashReporter::Annotation::FontName, name);
  
-@@ -1937,21 +2271,19 @@ void CoreTextFontList::ReadFaceNamesForFamily(
+@@ -1937,21 +2270,19 @@ void CoreTextFontList::ReadFaceNamesForFamily(
    fontlist::FontList* list = SharedFontList();
    nsAutoCString canonicalName(aFamily->DisplayName().AsString(list));
    const auto* facePtrs = aFamily->Faces(list);
@@ -461,7 +460,7 @@ index 0e338da..d60b078 100644
      gfxFontEntry::AutoTable nameTable(fe, kNAME);
      if (!nameTable) {
        continue;
-@@ -1964,10 +2296,37 @@ void CoreTextFontList::ReadFaceNamesForFamily(
+@@ -1964,10 +2295,37 @@ void CoreTextFontList::ReadFaceNamesForFamily(
      for (const auto& alias : otherFamilyNames) {
        nsAutoCString key;
        GenerateFontListKey(alias, key);
@@ -499,7 +498,7 @@ index 0e338da..d60b078 100644
    }
  }
  
-@@ -2011,6 +2370,21 @@ void CoreTextFontList::InitSystemFontNames() {
+@@ -2011,6 +2369,21 @@ void CoreTextFontList::InitSystemFontNames() {
  FontFamily CoreTextFontList::GetDefaultFontForPlatform(
      FontVisibilityProvider* aFontVisibilityProvider, const gfxFontStyle* aStyle,
      nsAtom* aLanguage) {
@@ -778,24 +777,88 @@ index b60cc7f..2a1ab83 100644
    bool hasMore = false;
    while (mEntries) {
      hasMore = false;
+@@ -2717,15 +2839,7 @@ BundledFontLoader::CreateEnumeratorFromKey(
+ already_AddRefed<IDWriteFontCollection>
+ gfxDWriteFontList::CreateBundledFontsCollection(IDWriteFactory* aFactory) {
+   nsCOMPtr<nsIFile> localDir;
+-  nsresult rv = NS_GetSpecialDirectory(NS_GRE_DIR, getter_AddRefs(localDir));
+-  if (NS_FAILED(rv)) {
+-    return nullptr;
+-  }
+-  if (NS_FAILED(localDir->Append(u"fonts"_ns))) {
+-    return nullptr;
+-  }
+-  bool isDir;
+-  if (NS_FAILED(localDir->IsDirectory(&isDir)) || !isDir) {
++  if (!gfxPlatformFontList::GetBundledFontsDir(getter_AddRefs(localDir))) {
+     return nullptr;
+   }
+ 
 diff --git a/gfx/thebes/gfxPlatformFontList.cpp b/gfx/thebes/gfxPlatformFontList.cpp
 index 837dd1a..12b74ca 100644
 --- a/gfx/thebes/gfxPlatformFontList.cpp
 +++ b/gfx/thebes/gfxPlatformFontList.cpp
-@@ -39,6 +39,9 @@
+@@ -39,6 +39,11 @@
  #include "mozilla/intl/OSPreferences.h"
  #include "mozilla/ipc/FileDescriptorUtils.h"
  #include "nsCRT.h"
 +#include "nsDirectoryServiceDefs.h"
 +#include "nsDirectoryServiceUtils.h"
++#include <stdlib.h>
 +#include "nsIFile.h"
++#include "prenv.h"
  #include "nsGkAtoms.h"
  #include "nsPresContext.h"
  #include "nsServiceManagerUtils.h"
-@@ -923,6 +926,133 @@ bool gfxPlatformFontList::MaskedFontListBlocks(
+@@ -923,6 +928,175 @@ bool gfxPlatformFontList::MaskedFontListBlocks(
               aLowercaseFamily.BeginReading(), aLowercaseFamily.Length()));
  }
  
++/* static */
++bool gfxPlatformFontList::GetBundledFontsDir(nsIFile** aOutDir) {
++  NS_ENSURE_ARG_POINTER(aOutDir);
++  *aOutDir = nullptr;
++  nsCOMPtr<nsIFile> dir;
++#ifdef XP_WIN
++  if (const wchar_t* envDir = _wgetenv(L"LITESAIL_FONTS_DIR");
++      envDir && *envDir) {
++    if (NS_SUCCEEDED(NS_NewLocalFile(
++            nsDependentString(reinterpret_cast<const char16_t*>(envDir)),
++            getter_AddRefs(dir)))) {
++      bool isDir = false;
++      if (NS_SUCCEEDED(dir->IsDirectory(&isDir)) && isDir) {
++        dir.forget(aOutDir);
++        return true;
++      }
++    }
++    dir = nullptr;
++  }
++#else
++  if (const char* envDir = PR_GetEnv("LITESAIL_FONTS_DIR");
++      envDir && *envDir) {
++    if (NS_SUCCEEDED(NS_NewNativeLocalFile(nsDependentCString(envDir),
++                                           getter_AddRefs(dir)))) {
++      bool isDir = false;
++      if (NS_SUCCEEDED(dir->IsDirectory(&isDir)) && isDir) {
++        dir.forget(aOutDir);
++        return true;
++      }
++    }
++    dir = nullptr;
++  }
++#endif
++  if (NS_FAILED(NS_GetSpecialDirectory(NS_GRE_DIR, getter_AddRefs(dir))) ||
++      NS_FAILED(dir->Append(u"fonts"_ns))) {
++    return false;
++  }
++  bool isDir = false;
++  if (NS_SUCCEEDED(dir->IsDirectory(&isDir)) && isDir) {
++    dir.forget(aOutDir);
++    return true;
++  }
++  return false;
++}
++
 +/* static */
 +bool gfxPlatformFontList::IsFontIsolationActive() {
 +  static const bool active = [] {
@@ -806,10 +869,7 @@ index 837dd1a..12b74ca 100644
 +      return false;
 +    }
 +    nsCOMPtr<nsIFile> dir;
-+    if (NS_FAILED(NS_GetSpecialDirectory(NS_GRE_DIR, getter_AddRefs(dir)))) {
-+      return false;
-+    }
-+    if (NS_FAILED(dir->Append(u"fonts"_ns)) ||
++    if (!GetBundledFontsDir(getter_AddRefs(dir)) ||
 +        NS_FAILED(dir->Append(u"groups.json"_ns))) {
 +      return false;
 +    }
@@ -926,7 +986,7 @@ index 837dd1a..12b74ca 100644
  // Used if a stylo thread wants to trigger InitOtherFamilyNames in the main
  // process: we can't do IPC from the stylo thread so we post this to the main
  // thread instead.
-@@ -1083,6 +1213,12 @@ already_AddRefed<gfxFontEntry> gfxPlatformFontList::LookupInSharedFaceNameList(
+@@ -1083,6 +1257,12 @@ already_AddRefed<gfxFontEntry> gfxPlatformFontList::LookupInSharedFaceNameList(
      WidthRange aWidthForEntry, SlantStyleRange aStyleForEntry) {
    nsAutoCString keyName(aFaceName);
    ToLowerCase(keyName);
@@ -939,7 +999,7 @@ index 837dd1a..12b74ca 100644
    fontlist::FontList* list = SharedFontList();
    fontlist::Family* family = nullptr;
    fontlist::Face* face = nullptr;
-@@ -1101,6 +1237,9 @@ already_AddRefed<gfxFontEntry> gfxPlatformFontList::LookupInSharedFaceNameList(
+@@ -1101,6 +1281,9 @@ already_AddRefed<gfxFontEntry> gfxPlatformFontList::LookupInSharedFaceNameList(
    if (!face || !family) {
      return nullptr;
    }
@@ -949,7 +1009,7 @@ index 837dd1a..12b74ca 100644
    FontVisibility level = aFontVisibilityProvider
                               ? aFontVisibilityProvider->GetFontVisibility()
                               : FontVisibility::User;
-@@ -1462,7 +1601,9 @@ already_AddRefed<gfxFont> gfxPlatformFontList::GlobalFontFallback(
+@@ -1462,7 +1645,9 @@ already_AddRefed<gfxFont> gfxPlatformFontList::GlobalFontFallback(
    // family still drops through to the cmap scan, which is what the forced path
    // used to do for every character.
    const bool maskedFontList = MaskedFontListAppliesTo(aFontVisibilityProvider);
@@ -960,7 +1020,7 @@ index 837dd1a..12b74ca 100644
                    gfxPlatform::GetPlatform()->UseCmapsDuringSystemFallback();
    FontVisibility level = aFontVisibilityProvider
                               ? aFontVisibilityProvider->GetFontVisibility()
-@@ -1524,13 +1665,23 @@ already_AddRefed<gfxFont> gfxPlatformFontList::GlobalFontFallback(
+@@ -1524,13 +1709,23 @@ already_AddRefed<gfxFont> gfxPlatformFontList::GlobalFontFallback(
      if (families) {
        for (uint32_t i = 0; i < SharedFontList()->NumFamilies(); i++) {
          fontlist::Family& family = families[i];
@@ -988,7 +1048,7 @@ index 837dd1a..12b74ca 100644
          }
          if (!family.IsFullyInitialized() &&
              StaticPrefs::gfx_font_rendering_fallback_async() &&
-@@ -1820,7 +1971,15 @@ bool gfxPlatformFontList::FindAndAddFamiliesLocked(
+@@ -1820,7 +2015,15 @@ bool gfxPlatformFontList::FindAndAddFamiliesLocked(
    }
  
    if (SharedFontList()) {
@@ -1005,7 +1065,7 @@ index 837dd1a..12b74ca 100644
      // If not found, and other family names have not yet been initialized,
      // initialize the rest of the list and try again. This is done lazily
      // since reading name table entries is expensive.
-@@ -1841,24 +2000,32 @@ bool gfxPlatformFontList::FindAndAddFamiliesLocked(
+@@ -1841,24 +2044,32 @@ bool gfxPlatformFontList::FindAndAddFamiliesLocked(
              break;
            }
          }
@@ -1043,7 +1103,7 @@ index 837dd1a..12b74ca 100644
        bool visible = IsVisibleToCSS(*family, visibilityLevel);
        if (visible || (allowHidden && family->IsHidden())) {
          aOutput->AppendElement(FamilyAndGeneric(family, aGeneric));
-@@ -2315,6 +2482,17 @@ static MaskConfig::SpoofedOS SystemUISpoofedOS(
+@@ -2315,6 +2526,17 @@ static MaskConfig::SpoofedOS SystemUISpoofedOS(
    const auto os = mozilla::dom::NavigatorManager::GetSpoofedOS(
        mozilla::dom::RoverfoxStorageManager::UserContextId(doc));
    switch (os) {
@@ -1065,7 +1125,7 @@ diff --git a/gfx/thebes/gfxPlatformFontList.h b/gfx/thebes/gfxPlatformFontList.h
 index f8039ce..3cf83b0 100644
 --- a/gfx/thebes/gfxPlatformFontList.h
 +++ b/gfx/thebes/gfxPlatformFontList.h
-@@ -667,6 +667,17 @@ class gfxPlatformFontList : public gfxFontInfoLoader {
+@@ -667,6 +667,18 @@ class gfxPlatformFontList : public gfxFontInfoLoader {
        FontVisibilityProvider* aFontVisibilityProvider,
        const nsACString& aLowercaseFamily);
  
@@ -1074,6 +1134,7 @@ index f8039ce..3cf83b0 100644
 +  // (mBundled = true), while host system families keep unprefixed keys
 +  // (mBundled = false) strictly for Chrome UI.
 +  static constexpr char kBundledKeyPrefix = '\x01';
++  static bool GetBundledFontsDir(nsIFile** aOutDir);
 +  static bool IsFontIsolationActive();
 +  static bool IsIsolatedContent(FontVisibilityProvider* aFontVisibilityProvider);
 +  static void ResolveSpoofedOSAlias(nsACString& aLowerKey);
