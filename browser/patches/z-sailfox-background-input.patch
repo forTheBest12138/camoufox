@@ -253,10 +253,10 @@ index df63778..3b20fe4 100644
        const uint64_t& aCallbackId);
  
 diff --git a/dom/ipc/BrowserParent.cpp b/dom/ipc/BrowserParent.cpp
-index 8b4018f..095cfd6 100644
+index 8b4018f..9c9ee01 100644
 --- a/dom/ipc/BrowserParent.cpp
 +++ b/dom/ipc/BrowserParent.cpp
-@@ -1750,6 +1750,90 @@ void BrowserParent::SendMouseWheelEvent(WidgetWheelEvent& aEvent) {
+@@ -1750,6 +1750,91 @@ void BrowserParent::SendMouseWheelEvent(WidgetWheelEvent& aEvent) {
    MOZ_ASSERT(!ret || aEvent.HasBeenPostedToRemoteProcess());
  }
  
@@ -333,6 +333,7 @@ index 8b4018f..095cfd6 100644
 +  // Force content-process synchronous scrolling so background tabs scroll
 +  // reliably even when they are not composited to a visible window surface.
 +  aEvent.mFlags.mHandledByAPZ = false;
++  aEvent.mScrollType = WidgetWheelEvent::SCROLL_SYNCHRONOUSLY;
 +
 +  ScrollableLayerGuid guid;
 +  uint64_t blockId = 0;
@@ -347,7 +348,7 @@ index 8b4018f..095cfd6 100644
  mozilla::ipc::IPCResult BrowserParent::RecvDispatchWheelEvent(
      const mozilla::WidgetWheelEvent& aEvent) {
    NS_ENSURE_TRUE(xpc::IsInAutomation(), IPC_FAIL(this, "Unexpected event"));
-@@ -2582,6 +2666,12 @@ mozilla::ipc::IPCResult BrowserParent::RecvRequestFocus(
+@@ -2582,6 +2667,12 @@ mozilla::ipc::IPCResult BrowserParent::RecvRequestFocus(
      return IPC_OK();
    }
  
