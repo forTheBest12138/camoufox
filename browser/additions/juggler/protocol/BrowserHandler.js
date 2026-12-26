@@ -96,8 +96,13 @@ export class BrowserHandler {
     }
     this._createdBrowserContextIds.clear();
     if (this._privilegedSandbox) {
-      Cu.nukeSandbox(this._privilegedSandbox);
+      const sandbox = this._privilegedSandbox;
       this._privilegedSandbox = null;
+      try {
+        Cu.nukeSandbox(sandbox);
+      } catch (e) {
+        // Already nuked or compartment is gone.
+      }
     }
   }
 
@@ -179,8 +184,11 @@ export class BrowserHandler {
       ...XPIProvider.startupPromises,
       ...XPIProvider.enabledAddonsStartupPromises,
     ]);
-    this._onclose();
-    Services.startup.quit(Ci.nsIAppStartup.eForceQuit);
+    try {
+      this._onclose();
+    } finally {
+      Services.startup.quit(Ci.nsIAppStartup.eForceQuit);
+    }
   }
 
   async ['Browser.grantPermissions']({browserContextId, origin, permissions}) {
@@ -329,6 +337,7 @@ export class BrowserHandler {
       Services.scriptSecurityManager.getSystemPrincipal(),
       {
         wantXrays: false,
+        freshCompartment: true,
         wantGlobalProperties: [
           "ChromeUtils",
           "URL",
