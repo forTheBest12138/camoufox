@@ -1144,3 +1144,38 @@ index f8039ce..3cf83b0 100644
    static void FontWhitelistPrefChanged(const char* aPref, void* aClosure);
  
    bool AddWithLegacyFamilyName(const nsACString& aLegacyName,
+diff --git a/gfx/thebes/SharedFontList.cpp b/gfx/thebes/SharedFontList.cpp
+--- a/gfx/thebes/SharedFontList.cpp
++++ b/gfx/thebes/SharedFontList.cpp
+@@ -1360,6 +1360,12 @@
+              "do not use when local face names are already set up!");
+   LOG_FONTLIST(("(shared-fontlist) local face search for (%s)",
+                 PromiseFlatCString(aName).get()));
++  const bool wantBundled =
++      !aName.IsEmpty() &&
++      aName.First() == gfxPlatformFontList::kBundledKeyPrefix;
++  const nsDependentCSubstring lookupName =
++      wantBundled ? gfxPlatformFontList::StripBundledKey(aName)
++                  : nsDependentCSubstring(aName);
+   char initial = aName[0];
+   Family* families = Families();
+   if (!families) {
+@@ -1368,6 +1374,9 @@
+   for (uint32_t i = 0; i < header.mFamilyCount; i++) {
+     Family* family = &families[i];
+     if (family->Key().BeginReading(this)[0] != initial) {
++      continue;
++    }
++    if (wantBundled && !family->IsBundled()) {
+       continue;
+     }
+     LOG_FONTLIST(("(shared-fontlist) checking family (%s)",
+@@ -1393,7 +1402,7 @@
+                       psname.get(), fullname.get()));
+         ToLowerCase(psname);
+         ToLowerCase(fullname);
+-        if (aName == psname || aName == fullname) {
++        if (lookupName == psname || lookupName == fullname) {
+           *aFamily = family;
+           *aFace = face;
+           return;
