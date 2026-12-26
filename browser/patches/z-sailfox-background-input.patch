@@ -361,3 +361,17 @@ index 7eba540..15f234f 100644
    nsContentUtils::RequestFrameFocus(*mFrameElement, aCanRaise, aCallerType);
    return IPC_OK();
  }
+diff --git a/layout/generic/ScrollContainerFrame.cpp b/layout/generic/ScrollContainerFrame.cpp
+index 0000000..0000000 100644
+--- a/layout/generic/ScrollContainerFrame.cpp
++++ b/layout/generic/ScrollContainerFrame.cpp
+@@ -4954,7 +4954,8 @@ void ScrollContainerFrame::ScrollBy(nsIntPoint aDelta, ScrollUnit aUnit,
+   bool isGenericOrigin = (aOrigin == ScrollOrigin::Other);
+ 
+   bool askApzToDoTheScroll = false;
+-  if ((aSnapFlags == ScrollSnapFlags::Disabled || !NeedsScrollSnap()) &&
++  if (aMode != ScrollMode::Instant &&
++      (aSnapFlags == ScrollSnapFlags::Disabled || !NeedsScrollSnap()) &&
+       gfxPlatform::UseDesktopZoomingScrollbars() &&
+       nsLayoutUtils::AsyncPanZoomEnabled(this) &&
+       !nsLayoutUtils::ShouldDisableApzForElement(GetContent()) &&
