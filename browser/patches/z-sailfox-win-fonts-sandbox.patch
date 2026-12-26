@@ -1,0 +1,128 @@
+diff --git a/security/sandbox/win/src/sandboxbroker/sandboxBroker.cpp b/security/sandbox/win/src/sandboxbroker/sandboxBroker.cpp
+--- a/security/sandbox/win/src/sandboxbroker/sandboxBroker.cpp
++++ b/security/sandbox/win/src/sandboxbroker/sandboxBroker.cpp
+@@ -89,6 +89,8 @@
+ #ifdef ENABLE_SYSTEM_EXTENSION_DIRS
+ static StaticAutoPtr<nsString> sUserExtensionsDir;
+ #endif
++static StaticAutoPtr<nsString> sSailfoxFontsDir;
++static StaticAutoPtr<nsString> sSailfoxFontsRealDir;
+ 
+ LazyLogModule sSandboxBrokerLog("SandboxBroker");
+ 
+@@ -145,6 +147,54 @@
+   }
+ }
+ 
++static void CacheSailfoxFontsDir() {
++  const wchar_t* envDir = _wgetenv(L"LITESAIL_FONTS_DIR");
++  if (!envDir || !*envDir) {
++    return;
++  }
++
++  nsAutoString rawDir(reinterpret_cast<const char16_t*>(envDir));
++  while (rawDir.Length() > 3 &&
++         (rawDir.Last() == u'\\' || rawDir.Last() == u'/')) {
++    rawDir.Truncate(rawDir.Length() - 1);
++  }
++  if (rawDir.IsEmpty()) {
++    return;
++  }
++
++  CacheAndStandardizeDir(rawDir, sSailfoxFontsDir);
++
++  HANDLE dirHandle = ::CreateFileW(
++      rawDir.getW(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
++  if (dirHandle == INVALID_HANDLE_VALUE) {
++    return;
++  }
++
++  wchar_t finalBuf[32768];
++  DWORD len = ::GetFinalPathNameByHandleW(
++      dirHandle, finalBuf, sizeof(finalBuf) / sizeof(finalBuf[0]),
++      FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
++  ::CloseHandle(dirHandle);
++  if (len == 0 || len >= sizeof(finalBuf) / sizeof(finalBuf[0])) {
++    return;
++  }
++
++  nsAutoString realDir(reinterpret_cast<const char16_t*>(finalBuf), len);
++  if (Substring(realDir, 0, 8).Equals(u"\\\\?\\UNC\\"_ns)) {
++    realDir.Replace(0, 8, u"\\\\"_ns);
++  } else if (Substring(realDir, 0, 4).Equals(u"\\\\?\\"_ns)) {
++    realDir.Cut(0, 4);
++  }
++  while (realDir.Length() > 3 &&
++         (realDir.Last() == u'\\' || realDir.Last() == u'/')) {
++    realDir.Truncate(realDir.Length() - 1);
++  }
++  if (!realDir.IsEmpty() && ::_wcsicmp(realDir.getW(), rawDir.getW()) != 0) {
++    CacheAndStandardizeDir(realDir, sSailfoxFontsRealDir);
++  }
++}
++
+ /* static */
+ void SandboxBroker::Initialize(sandbox::BrokerServices* aBrokerServices,
+                                const nsAString& aBinDir) {
+@@ -155,6 +205,8 @@
+   if (!aBinDir.IsEmpty()) {
+     CacheAndStandardizeDir(aBinDir, sBinDir);
+   }
++
++  CacheSailfoxFontsDir();
+ 
+   // This is exported by the executable, which might not export it if it is from
+   // a different version because of a broken installation.
+@@ -184,6 +236,8 @@
+ #ifdef ENABLE_SYSTEM_EXTENSION_DIRS
+     sUserExtensionsDir = nullptr;
+ #endif
++    sSailfoxFontsDir = nullptr;
++    sSailfoxFontsRealDir = nullptr;
+   });
+ }
+ 
+@@ -226,6 +280,22 @@
+     NS_ERROR("Failed to add file policy rule.");
+     LOG_E("Failed (ResultCode %d) to add %d access to: %S", result, aAccess,
+           rulePath.getW());
++  }
++}
++
++template <typename TC>
++static void AddSailfoxFontsRules(TC* aConfig) {
++  if (sSailfoxFontsDir) {
++    AddCachedDirRule(aConfig, sandbox::FileSemantics::kAllowReadonly,
++                     sSailfoxFontsDir);
++    AddCachedDirRule(aConfig, sandbox::FileSemantics::kAllowReadonly,
++                     sSailfoxFontsDir, u"\\*"_ns);
++  }
++  if (sSailfoxFontsRealDir) {
++    AddCachedDirRule(aConfig, sandbox::FileSemantics::kAllowReadonly,
++                     sSailfoxFontsRealDir);
++    AddCachedDirRule(aConfig, sandbox::FileSemantics::kAllowReadonly,
++                     sSailfoxFontsRealDir, u"\\*"_ns);
+   }
+ }
+ 
+@@ -1202,6 +1272,9 @@
+     AddCachedDirRule(config, sandbox::FileSemantics::kAllowReadonly, sBinDir,
+                      u"\\*"_ns);
+ 
++    // Sailfox: allow read-only access to dynamic LITESAIL_FONTS_DIR.
++    AddSailfoxFontsRules(config);
++
+     // Add rule to allow read access to the chrome directory within profile.
+     AddCachedDirRule(config, sandbox::FileSemantics::kAllowReadonly,
+                      sProfileDir, u"\\chrome\\*"_ns);
+@@ -1422,6 +1495,9 @@
+   // Add rule to allow read access to installation directory.
+   AddCachedDirRule(&trackingConfig, sandbox::FileSemantics::kAllowReadonly,
+                    sBinDir, u"\\*"_ns);
++
++  // Sailfox: allow read-only access to dynamic LITESAIL_FONTS_DIR.
++  AddSailfoxFontsRules(&trackingConfig);
+ 
+   AddShaderCachesToPolicy(&trackingConfig, aSandboxLevel);
+ 
