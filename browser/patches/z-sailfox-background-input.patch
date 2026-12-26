@@ -362,7 +362,6 @@ index 8b4018f..9c9ee01 100644
    return IPC_OK();
  }
 diff --git a/layout/generic/ScrollContainerFrame.cpp b/layout/generic/ScrollContainerFrame.cpp
-index 0000000..0000000 100644
 --- a/layout/generic/ScrollContainerFrame.cpp
 +++ b/layout/generic/ScrollContainerFrame.cpp
 @@ -4992,7 +4992,8 @@ void ScrollContainerFrame::ScrollBy(nsIntPoint aDelta, ScrollUnit aUnit,
