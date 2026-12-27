@@ -34,7 +34,7 @@ diff --git a/gfx/thebes/CoreTextFontList.cpp b/gfx/thebes/CoreTextFontList.cpp
 +          ? MakeRefPtr<CTFontEntry>(name, aFace->mIndex, aFace->mWeight)
 +          : MakeRefPtr<CTFontEntry>(name, WeightRange(FontWeight::NORMAL),
 +                                    false, 16.0);
-+  gfxFontEntry::AutoTable nameTable(fe, kNAME);
++  gfxFontEntry::AutoTable nameTable(fe, TRUETYPE_TAG('n', 'a', 'm', 'e'));
 +  if (!nameTable) {
 +    return false;
 +  }
