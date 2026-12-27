@@ -1,0 +1,57 @@
+diff --git a/gfx/thebes/CoreTextFontList.h b/gfx/thebes/CoreTextFontList.h
+--- a/gfx/thebes/CoreTextFontList.h
++++ b/gfx/thebes/CoreTextFontList.h
+@@ -270,6 +270,10 @@
+                               bool aNeedFullnamePostscriptNames)
+       MOZ_REQUIRES(mLock) override;
+ 
++  bool ReadFaceNames(const mozilla::fontlist::Family* aFamily,
++                     const mozilla::fontlist::Face* aFace,
++                     nsCString& aPSName, nsCString& aFullName) override;
++
+ #ifdef MOZ_BUNDLED_FONTS
+   void ActivateBundledFonts();
+ #endif
+diff --git a/gfx/thebes/CoreTextFontList.cpp b/gfx/thebes/CoreTextFontList.cpp
+--- a/gfx/thebes/CoreTextFontList.cpp
++++ b/gfx/thebes/CoreTextFontList.cpp
+@@ -1961,6 +1961,39 @@
+   }
+ }
+ 
++bool CoreTextFontList::ReadFaceNames(const fontlist::Family* aFamily,
++                                     const fontlist::Face* aFace,
++                                     nsCString& aPSName,
++                                     nsCString& aFullName) {
++  if (!aFamily || !aFace) {
++    return false;
++  }
++  fontlist::FontList* list = SharedFontList();
++  nsAutoCString name(aFace->mDescriptor.AsString(list));
++  const bool isBundled = aFamily->IsBundled() && IsFontIsolationActive();
++  RefPtr<gfxFontEntry> fe =
++      isBundled
++          ? MakeRefPtr<CTFontEntry>(name, aFace->mIndex, aFace->mWeight)
++          : MakeRefPtr<CTFontEntry>(name, WeightRange(FontWeight::NORMAL),
++                                    false, 16.0);
++  gfxFontEntry::AutoTable nameTable(fe, kNAME);
++  if (!nameTable) {
++    return false;
++  }
++  uint32_t dataLength;
++  const char* nameData = hb_blob_get_data(nameTable, &dataLength);
++  bool ok = false;
++  if (NS_SUCCEEDED(gfxFontUtils::ReadCanonicalName(
++          nameData, dataLength, gfxFontUtils::NAME_ID_POSTSCRIPT, aPSName))) {
++    ok = true;
++  }
++  if (NS_SUCCEEDED(gfxFontUtils::ReadCanonicalName(
++          nameData, dataLength, gfxFontUtils::NAME_ID_FULL, aFullName))) {
++    ok = true;
++  }
++  return ok;
++}
++
+ static CFStringRef CopyRealFamilyName(CTFontRef aFont) {
+   AutoCFTypeRef<CFStringRef> psName(CTFontCopyPostScriptName(aFont));
+   AutoCFTypeRef<CGFontRef> cgFont(
