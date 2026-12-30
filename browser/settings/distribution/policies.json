@@ -21,8 +21,6 @@
     "DisableFirefoxAccounts": true,
     "DisableFormHistory": true,
     "WindowsSSO": false,
-    "PasswordManagerEnabled": false,
-    "OfferToSaveLogins": false,
     "ExtensionUpdate": false,
     "Extensions": {
       "Uninstall": [
